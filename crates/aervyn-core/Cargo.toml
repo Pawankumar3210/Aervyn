@@ -1,0 +1,11 @@
+[package]
+name = "aervyn-core"
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+description = "Minimal normalized hand-tracking and gesture domain core for Aervyn Phase 1"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
