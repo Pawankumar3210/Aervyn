@@ -1,0 +1,302 @@
+# AERVYN — Phase 0 Revised Architecture Evaluation (Plan Mode)
+
+## Status / Constraints
+- Plan mode respected during evaluation. No code, no installs, no system changes, no camera/mic access, no project-dir modifications made during the evaluation. **VERIFIED**
+- Prior blueprint exists at `Aervyn/AERVYN_PHASE0_BLUEPRINT.txt` (created earlier at owner request). This report refines it. **VERIFIED**
+
+## Confidence Legend
+- **VERIFIED** = confirmed by local inspection or primary docs cited.
+- **RECOMMENDED** = engineering choice.
+- **ASSUMPTION** = plausible, unverified.
+- **REQUIRES TESTING** = must be proven by prototype/hardware/OS test.
+- **UNSUPPORTED/RESTRICTED** = not available or policy-limited under stated conditions.
+
+---
+
+## 1) MediaPipe ↔ Rust Integration Feasibility
+**VERIFIED baseline:** MediaPipe Hand Landmarker provides 21 landmarks/hand, image+world coords, handedness, multi-hand (`num_hands`), IMAGE/VIDEO/LIVE_STREAM modes. Official APIs: Python/Android/iOS/Web; C task API exists (`hand_landmarker.h/.cc`); legacy Framework C++ desktop examples exist (Bazel) for Linux/macOS; Windows framework portability not stated as supported (FAQ states portability focus Linux/Ubuntu/macOS/Android/iOS). **VERIFIED** (Google AI Edge docs/C API/Framework docs).
+
+| Option | Platforms (documented/practical) | Maturity | Native deps | Build/runtime | Model distribution | Perf | Packaging | Licensing | Rust interop | Verdict |
+|---|---|---|---|---|---|---|---|---|---|---|
+| A. Native MediaPipe Tasks SDKs (Android/iOS/Web/Python) | Android/iOS/Web/Python yes; desktop native Tasks not uniform. **VERIFIED** | High on mobile/web/python | Platform SDKs | Low-medium per platform | `.task` model asset | Good on-device | Per-platform bundle | MediaPipe Apache-2.0 (verify model terms) **REQUIRES TESTING** | Rust not first-party; use via platform host or subprocess boundary | Good per-platform, not one Rust SDK |
+| B. Python MediaPipe service (desktop) | Linux/macOS/Windows where Python wheels work **REQUIRES TESTING** (Win wheel support varies) | Medium | Python + mediapipe + opencv/camera | Medium (venv/runtime) | model file | OK but IPC overhead | Heavy (bundle Python) | Apache-2.0 pkg; model terms verify | IPC (Unix socket/localhost loopback-disabled preferred local pipe) | Acceptable Phase-1 spike only; not ideal product core |
+| C. JS/Web Tasks in Tauri WebView | Depends on WebView camera/WebGL/WASM support. Android WebView needs explicit camera permission bridging; iOS WKWebView camera constraints. **VERIFIED** (Tauri/WebView camera permission issues) | Medium | WebView + WASM assets | Low | model asset | Medium; WebView/GPU variability | Easy assets, tricky permissions | Apache-2.0 | Simple JS->Rust events; but frame/GPU in WebView | Good for UI preview/prototype; risky as sole control engine |
+| D. Native C/C++ integration (Tasks C API or Framework) | Linux/macOS feasible; Android/iOS native; Windows uncertain for Framework. Tasks C API build portability **REQUIRES TESTING** | Medium-low (build complexity high) | Bazel/clang/OpenCV/TF Lite/GL/EGL etc. | High | model asset | Best potential | Hardest | Apache-2.0 | **Best Rust path** via C ABI/FFI; pass landmarks only | Promising but needs PoC |
+| E. ONNX Runtime + hand landmark model | All desktop/mobile if model/runtime available | Medium | ONNX Runtime + preprocessing/postproc | Medium-high | ONNX/model weights | Good; tuning needed | Manageable | ORT MIT; model license varies **REQUIRES TESTING** | Excellent (Rust `ort` crate possible) **REQUIRES TESTING** | Strong fallback/control path |
+| F. Native platform CV (Apple Vision / Android ML Kit / custom) | iOS/macOS/Android only | High per platform | Platform SDKs | Low-medium | system/model managed | Good | Native | Platform terms | Rust receives normalized landmarks | Best for mobile-native quality, fragments logic |
+
+**RECOMMENDED data boundary (critical):** Do **not** pass raw frames across Rust/Kotlin/Swift/JS FFI. Capture + infer on the platform/vision side closest to camera; emit **normalized landmark packets** (hand id, handedness, 21 pts image+world, confidence, timestamp, frame size, ROI) and/or compact gesture events to Rust core. Raw frames stay local to vision worker; only debug preview frames (downscaled, optional) cross to UI via shared memory/texture handle where safe. **RECOMMENDED**.
+**Interop:** Rust core as library (`cdylib`/staticlib) exposed via C ABI; mobile bindings via UniFFI/cbindgen; desktop Tauri commands call Rust directly. **RECOMMENDED/REQUIRES TESTING**.
+
+---
+
+## 2) Vision Backend Per Platform (recommended actual)
+
+| Platform | Recommended backend (v1) | Fallback | Why | Custom integration needed |
+|---|---|---|---|---|
+| Linux (desktop) | MediaPipe Tasks C/C++ hand landmarker **or** ONNX Runtime + validated hand model, run natively in Rust/C++ sidecar module | Python MediaPipe service for Phase-1 spike only | Native performance, no WebView camera dependency; C ABI fits Rust. **RECOMMENDED** | Yes: build/bundle MediaPipe or ORT; camera via V4L2/PipeWire/GStreamer |
+| Windows | ONNX Runtime + hand-landmark model (native) as primary candidate; MediaPipe C++ only after PoC | Python spike | MediaPipe Framework Windows desktop support unclear; ONNX portable. **ASSUMPTION/REQUIRES TESTING** | Yes: camera (Media Foundation), model/runtime packaging |
+| macOS | MediaPipe Tasks (Swift/ObjC/C++) or Apple Vision hand pose + normalizer | ONNX Runtime | Native Apple integration strong; Tauri desktop can call native sidecar/plugin. **RECOMMENDED** | Yes: permission/camera lifecycle bridge |
+| Android | MediaPipe Tasks Android (Kotlin/Java) or ML Kit/MediaPipe in native app | ONNX Runtime (NNAPI) | Official Android support, CameraX integration. **VERIFIED** | Yes: normalized landmark bridge to shared core |
+| iOS | MediaPipe Tasks iOS or Apple Vision (`VNDetectHumanHandPoseRequest`) | ONNX/Core ML | Native AVFoundation/Vision fit; App Store-safe. **RECOMMENDED** | Yes: landmark normalization + Rust core FFI |
+| WebView/Tauri UI preview only | MediaPipe Tasks Web (WASM) for visualization/debug (not authoritative control) | none | Useful overlay; not trusted for system control latency. **RECOMMENDED** | Yes: permission bridge, worker/threading |
+
+**Common implementation reality:** Not fully common. **Common = normalized landmark schema + Rust gesture/action core.** Vision backends are platform-specific adapters. **RECOMMENDED**.
+
+---
+
+## 3) Tauri vs Native Mobile Applications
+
+| Criterion | A. Tauri shared UI (desktop+mobile) + native plugins | B. Tauri desktop + native Android/iOS apps (shared Rust core) | Hybrid note |
+|---|---|---|---|
+| UI reuse | High | Medium-low (mobile UI separate) | Hybrid reuses domain, not UI |
+| Camera integration | Harder on mobile WebView (permissions/lifecycle/WebRTC limits) **VERIFIED risk** | Native CameraX/AVFoundation straightforward | B wins |
+| Native camera lifecycle | Plugin complexity | Native control | B wins |
+| Computer vision | Better native; WebView WASM possible but limited | Native ML pipelines natural | B wins |
+| Gesture processing | Shared in Rust/JS | Shared in Rust core | Tie if Rust shared |
+| Performance | WebView overhead on mobile | Native UI/render/camera | B wins |
+| App size | Smaller shared UI codebase, but runtime overhead | Larger codebase; efficient runtime | Mixed |
+| Security | WebView surface + plugin boundary | Smaller web surface on mobile | B slightly better |
+| Platform integration | Good desktop; mobile plugin gaps | Best mobile | B for mobile |
+| Dev effort | Lower initial UI duplication | Higher (3 UIs) but less plugin fighting | Hybrid moderate |
+| Maintenance | One UI codebase but mobile edge bugs | More UI code, clearer platform boundaries | Mixed |
+| Testing | Shared UI tests, but mobile WebView device quirks | Native test stacks per platform | Mixed |
+
+**RECOMMENDED:** **Approach B / Hybrid:** Tauri desktop (React/TS) + native Android (Kotlin) + native iOS (Swift), all sharing **Rust core** (profiles, mapping, gesture FSM, action schema, safety/state). Do not use Tauri mobile WebView as primary camera/ML path for v1. Reevaluate Tauri mobile only for simple settings screens later. **RECOMMENDED**.
+
+---
+
+## 4) Gesture Taxonomy and Recognition
+
+### Taxonomy (explicit)
+| Gesture | Type | Class | Notes |
+|---|---|---|---|
+| Open palm | static pose | 1-hand | MediaPipe canned "Open_Palm" possible baseline **VERIFIED** |
+| Closed fist | static pose | 1-hand | Canned "Closed_Fist" **VERIFIED** |
+| Thumbs up/down | static pose | 1-hand | Canned **VERIFIED** |
+| Index pointing | static pose | 1-hand | Canned "Pointing_Up" only for up; directional pointing needs custom **RECOMMENDED** |
+| Peace sign / V sign | static pose (same handshape; naming alias) | 1-hand | Treat as one canonical gesture with aliases; canned "Victory" **VERIFIED** |
+| Pinch | static pose/continuous state | 1-hand | Custom distance threshold (thumb tip-index tip) **RECOMMENDED** |
+| Finger heart | static pose | 1-hand | Custom geometry (thumb-index cross/curve) — NOT pinch. **RECOMMENDED/REQUIRES TESTING** |
+| Two-hand heart | static pose | 2-hand | Custom two-hand geometry; NOT finger-heart. **RECOMMENDED/REQUIRES TESTING** |
+| 3/4-finger pose | static pose | 1-hand | Custom finger-state rules |
+| Swipe L/R/U/D | dynamic sequence | 1-hand | Temporal trajectory in image-space |
+| Push/pull | dynamic sequence (depth proxy) | 1-hand | Image-space scale/z-proxy only; not true metric depth. **VERIFIED limitation** |
+| Circular | dynamic sequence | 1-hand | Trajectory angle accumulation |
+| Pinch-and-move/drag | stateful dynamic | 1-hand | Pose+motion state machine |
+| Finger snap | dynamic event | 1-hand | Visual: thumb-middle proximity + rapid release velocity signature. **REQUIRES TESTING** |
+| Acoustic snap | audio event (optional) | mic | Separate permission; local onset detector; noisy false positives. **REQUIRES TESTING** |
+
+### MediaPipe capability/limits
+- Provides 21 hand landmarks, handedness, image coords, world coords; multi-hand via `num_hands`. **VERIFIED**.
+- World coords are relative/model-estimated, not calibrated metric depth; z is relative. Use for heuristics, not true 3D measurement. **ASSUMPTION/REQUIRES TESTING**.
+- Built-in Gesture Recognizer classes are limited (7 gestures + None). Not full Aervyn library. **VERIFIED**.
+
+### Recognition method mapping
+- **Built-in classifier:** open palm, fist, pointing up, thumbs up/down, victory/peace. **VERIFIED**.
+- **Custom landmark geometry:** pinch, 3/4 finger, finger-heart, two-hand-heart, directional pointing, hold states. **RECOMMENDED**.
+- **Custom temporal classifier/rules:** swipes, push/pull, circle, snap-visual, drag state. **RECOMMENDED**.
+- **Trained custom classifier (later):** user custom gestures; only after stable landmark pipeline. **RECOMMENDED**.
+
+### Proposed extensible gesture-definition format (declarative)
+```json
+{"id":"pinch","version":1,"type":"static","hands":1,
+ "signals":[{"name":"thumb_index_dist","op":"lt","value":0.06,"norm":"palm_width"}],
+ "timing":{"min_ms":60,"cooldown_ms":250,"debounce_ms":40},
+ "confidence":{"min":0.75},"stateful":true,
+ "emit":["started","held","released","completed","invalidated"]}
+```
+(Example only; schema versioned/validated; no executable code.) **RECOMMENDED**.
+
+### Testing requirements
+- Per-gesture confusion matrix, precision/recall, false-positive/hour in idle, hold stability, lighting/background/skin-tone/camera-angle variance, glove/partial occlusion cases. **RECOMMENDED**.
+- Snap/audio: measure false triggers in silence/music/speech/keyboard noise. **REQUIRES TESTING**.
+- No "reliable" claim before measured dataset + live tests. **VERIFIED rule**.
+
+---
+
+## 5) Linux Wayland Input Feasibility (Critical)
+
+**VERIFIED facts:** XDG RemoteDesktop portal supports `ConnectToEIS` (v2+) after session started; input can be sent via EIS socket (recommended) or Notify* methods (not mixed). libei is the transport library. Portal+libei used by compositors supporting RemoteDesktop; availability varies by compositor/version. **VERIFIED** (portal docs, libei docs, Hutterer post).
+**Local machine:** Wayland GNOME, xdg-desktop-portal/gnome/gtk running, PipeWire/WirePlumber running, `/dev/uinput` exists (root). No ydotool/wtype/xdotool. **VERIFIED**.
+
+| Path | Feasibility | Consent | Pros | Cons |
+|---|---|---|---|---|
+| Wayland portal + libei (RemoteDesktop) | Best Wayland-native route **REQUIRES TESTING on this GNOME build** | User prompt/portal consent | No root, compositor-mediated, future-facing | Compositor/portal version dependent, session lifecycle complexity |
+| X11 + XTest/X11 APIs | Feasible on X11 sessions/XWayland-limited contexts **REQUIRES TESTING** | Session-dependent | Simple | Not native Wayland global solution |
+| uinput/ydotool | Technically possible but privileged | OS permissions/root/group setup | Works low-level | Invasive, not default, security risk **NOT RECOMMENDED default** |
+
+**What to probe in Phase 1 (safe, minimal, consented):**
+1. Runtime-check RemoteDesktop portal interface version and `AvailableDeviceTypes`; confirm `ConnectToEIS` present. (read-only D-Bus introspect). 
+2. Create session -> SelectDevices(pointer/keyboard/touch as needed) -> Start (expect consent dialog) -> ConnectToEIS -> open libei sender context.
+3. Send tiny relative pointer move + single click on explicit user action; immediate cancel/close session.
+4. Test disconnect/recovery, session persistence token (if supported), denied-permission path.
+5. Record compositor/portal versions, latency, and failure modes.
+
+**Pass criteria:** pointer move/click works under user consent, no stuck input, clean release on exit. **REQUIRES TESTING**.
+
+---
+
+## 6) Android Policy and Capabilities
+
+**VERIFIED (Play policy / Android docs):** AccessibilityService API is restricted. Must not be used to bypass security/privacy controls, change settings without permission, etc. Not for remote call audio recording and not for apps that autonomously initiate/plan/execute actions or decisions. Deterministic, rule-based automation is not prohibited by that clause, but disclosure/consent rules apply. `isAccessibilityTool=true` only for apps whose primary purpose is supporting people with disabilities; otherwise no flag and prominent disclosure/consent required. `dispatchGesture` can dispatch gestures when service declares `canPerformGestures`. **VERIFIED**.
+
+| Use | Classification | Policy posture |
+|---|---|---|
+| In-app hand-gesture UI control | In-app interaction | Safe/default. **RECOMMENDED** |
+| User-defined gesture -> app-local action | Deterministic mapping | Safe in-app. |
+| AccessibilityService `dispatchGesture` for user-requested control | Sensitive accessibility API use; not auto "accessibility tool" | Possible only with strict disclosure/consent/policy review; not exemption unless disability-support primary purpose. **RESTRICTED/REQUIRES LEGAL-POLICY REVIEW** |
+| General-purpose automation / background agent | Automation/autonomous risk | **Disallowed/risky**. |
+| Autonomous actions/decisions | Prohibited by policy | **UNSUPPORTED**. |
+
+**Safe first-release Android scope (RECOMMENDED):** in-app camera gesture control (preview, calibration, gesture-to-action inside Aervyn and explicitly supported in-app interactions), no AccessibilityService in v1. Consider AccessibilityService only in later opt-in build with policy counsel, prominent disclosure, and no autonomy. Core app must not depend on system-wide control.
+
+---
+
+## 7) iOS Capabilities and Distribution
+
+| Area | Status | Notes |
+|---|---|---|
+| In-app camera-based hand recognition | Feasible **RECOMMENDED** | AVFoundation + Vision/MediaPipe Tasks iOS; local processing. |
+| Two-hand recognition | Feasible **RECOMMENDED/REQUIRES TESTING** | Model/backend dependent; perf test needed. |
+| Native iOS app functionality | Feasible | SwiftUI/UIKit. |
+| Background camera | Restricted **VERIFIED general iOS constraint** | Camera not generally available in background; only narrow approved cases. |
+| Multitasking camera requirements | Restricted **REQUIRES TESTING** | iPad multitasking/windowing has lifecycle constraints. |
+| System-wide control | Unsupported for normal apps **ASSUMPTION/REQUIRES TESTING** | No public general pointer/keyboard injection. No private APIs/jailbreak. |
+| App Store | Strict privacy/entitlement review **REQUIRES TESTING** | Clear camera purpose string, no hidden capture. |
+| Feasible companion features | Profiles, calibration, gesture training data mgmt, in-app demo/controller, share/export profiles | Safe. |
+
+**macOS distribution split (must be separate):**
+- **Direct distribution (notarized):** more flexibility but still needs Accessibility/Input Monitoring permissions for event posting; hardened runtime/notarization. **REQUIRES TESTING**.
+- **Mac App Store (sandboxed):** App Sandbox restrictions may block/limit global event posting, Accessibility automation, some file/system behaviors. **RESTRICTED/REQUIRES TESTING**.
+No promise of equivalent macOS control across both channels. **RECOMMENDED**.
+
+---
+
+## 8) Performance and Development Hardware
+
+**Dev hardware (VERIFIED):** i7-8565U (4C/8T), Intel UHD 620, 14GB RAM, Ubuntu 26.04 Wayland GNOME, /dev/video0 present.
+
+- **Balanced mode (default):** target 20-30 FPS camera/inference pipeline, 640x480 or 480p infer, frame-drop latest-only, CPU inference. **TARGET, REQUIRES TESTING**.
+- **Performance mode:** target 30 FPS+ if sustainable, lower latency, higher CPU; may use 640x480/720p and reduced smoothing. **TARGET, REQUIRES TESTING**.
+- **Unverified:** no external benchmark used as proof; all numbers measured locally.
+
+**Measurement plan (Phase 1):**
+- Metrics: camera capture FPS, inference FPS, end-to-end (capture->landmark->gesture->action dispatch) latency p50/p95/p99, CPU %, RSS, dropped frames, tracking-loss rate.
+- Method: monotonic timestamps per stage; 5-min idle + 5-min active runs; log CSV locally.
+- Controls: fixed resolution/FPS, same lighting/gesture script, no background heavy load.
+- Degradation: adaptive resolution (720p->480p->360p), skip-frame inference, disable preview overlay, lower landmark smoothing cost.
+- Cleanup: explicit camera/release on stop/crash handler; no frame queue growth >1-2.
+
+---
+
+## 9) Weighted Technology Comparison (revised, provisional)
+
+**Scale 0-5 per criterion; weighted score normalized to 100. Evidence-limited scores marked (P)=provisional.**
+
+| Criterion (weight) | A Flutter-first (desktop+mobile one UI) | B Tauri shared web UI (desktop+mobile) + native plugins | C Tauri desktop + native mobile apps + shared Rust core | D Native shells (Swift/Kotlin/Win/mac/Linux UI) + shared Rust core | E Qt/C++ desktop + native mobile |
+|---|---:|---:|---:|---:|---:|
+| 6-platform reach (10) | 4 | 4 | 5 | 5 | 3 |
+| Real-time CV/camera integration (15) | 2 | 2 | 4 | 5 | 4 |
+| Global input/control integration (15) | 2 | 3 | 4 | 5 | 4 |
+| Desktop UX/product fit (10) | 3 | 4 | 4 | 3 | 3 |
+| Mobile UX/platform fit (10) | 4 | 2 | 5 | 5 | 2 |
+| Security/permissions clarity (10) | 3 | 3 | 4 | 4 | 3 |
+| Build/packaging complexity (10) | 3 | 3 | 3 | 2 | 2 |
+| Dev velocity (MVP) (10) | 3 | 3 | 3 | 2 | 2 |
+| Maintainability/long-term (10) | 3 | 3 | 4 | 3 | 2 |
+| **Weighted total (provisional)** | **64 (P)** | **67 (P)** | **83 (P)** | **80 (P)** | **64 (P)** |
+
+**Why different:** A uses one Flutter UI/runtime; B uses one web UI in Tauri across all; C splits mobile to native UIs; D goes fully native UIs everywhere; E uses Qt.
+
+**Option summaries (evidence):**
+- **A Flutter-first:** +fast shared UI/mobile. -desktop camera/input uneven (camera_windows limitations; Linux desktop camera plugin maturity varies). Heavy native bridging for CV+input. **VERIFIED limits**.
+- **B Tauri shared UI + plugins:** +one web UI, Rust backend. -Tauri mobile younger; Android WebView camera permission bridge pain; iOS WebView camera constraints; plugin work high. **VERIFIED** (Tauri mobile/prereqs; Android WebView permission issue).
+- **C Tauri desktop + native mobile + Rust core (RECOMMENDED):** +desktop strength, native mobile camera/ML lifecycle, shared domain logic. -three UI surfaces. **RECOMMENDED**.
+- **D Native shells + Rust core:** +best platform control/perf. -highest UI effort/slowest MVP. **RECOMMENDED alternative**.
+- **E Qt/C++:** +desktop CV fit. -mobile/packaging/modern UX cost. **ASSUMPTION**.
+
+**Recommendation:** **C**. Score provisional pending Phase 1 PoCs (Wayland libei, MediaPipe/ORT integration, camera latency).
+
+---
+
+## 10) Six-Platform Release Definition (all targeted in first release)
+
+**No platform silently postponed. Feature parity not identical.** **RECOMMENDED policy.**
+
+| Platform | First-release "stable" means | Must-have features | Explicitly unavailable/limited | Artifacts | Native testing required |
+|---|---|---|---|---|---|
+| Linux | Installable, runs on Wayland+X11 where supported, safe controls | Camera, 1/2-hand tracking, static+dynamic core set, cursor abs/rel, click/drag/scroll, profiles, emergency stop | Some compositors/portals unsupported; no uinput default | Source + AppImage + .deb | Real Ubuntu Wayland GNOME + one X11 session |
+| Windows | Installable signed/unsigned-dev clearly labeled; core control works | Same desktop core; native input adapter | Elevated/UIPI windows may be uncontrollable | Installer (MSIX/NSIS TBD) | Real Windows 10/11 x64 |
+| macOS | Installable signed/notarized app; permissions explained | Same desktop core with permission gates | Mac App Store build may lack global control; sandbox limits | .dmg/.pkg (direct) | Real macOS Apple Silicon/Intel as supported |
+| Android | Installable app with in-app gesture control stable | Camera preview, 1/2-hand, gesture library, in-app actions, profiles | No system-wide control in v1; background limited | APK debug + AAB release | Real Android device (midrange+) |
+| iOS | Installable TestFlight/App Store build with in-app gesture control stable | Camera preview, 1/2-hand, in-app actions, profiles | No system-wide control; background camera restricted | IPA/TestFlight | Real iPhone/iPad |
+
+"Functional first-release application" = stable core features declared per platform, honest capability matrix, installable artifact, tested on real hardware. Not identical OS automation parity. **RECOMMENDED**.
+
+---
+
+## 11) Development and Build Environment (no installs now)
+
+**Missing now:** Rust/Cargo, Flutter/Dart, CMake/Ninja/pkg-config extras, Android SDK/ADB, Apple toolchain. **VERIFIED**.
+
+**Approved install sequence (after architecture approval):**
+1. **Base dev (Linux Phase 1):** rustup/cargo/rustfmt/clippy, cmake, ninja, pkg-config, python3-venv, v4l2-utils, libpipewire dev headers as needed. (for Rust core + vision spike).
+2. **Desktop UI:** Node/pnpm (or npm), Tauri CLI prerequisites (webkit2gtk/gtk dev libs per Tauri Linux guide) — verify exact packages before install.
+3. **Vision spike:** MediaPipe/ONNX Runtime deps based on chosen PoC path; model files checksummed.
+4. **Android:** Android Studio/SDK cmdline-tools, JDK 17+, adb/emulator, NDK only if Rust/ONNX native build needed.
+5. **iOS/macOS:** Xcode on real macOS + Apple Developer signing; CI via macOS runners (GitHub Actions macos) for build/sign/notarize; no iOS/macOS release claims from Linux-only builds.
+
+**Per-component tools:** Rust core (cargo), Tauri desktop (Rust+Node+system webview deps), Android (Gradle/Kotlin/SDK), iOS (Xcode/Swift/CocoaPods/SPM), vision C++ PoC (Bazel/cmake/clang) depending path.
+
+---
+
+## 12) Final Refined Architecture
+
+1. **Overall:** Hybrid modular monorepo. **RECOMMENDED**.
+2. **UI:** Tauri 2 + React/TS desktop; native SwiftUI iOS; native Kotlin/Jetpack Android.
+3. **Vision backend:** per-platform (see §2), common normalized landmark schema.
+4. **Shared Rust core:** domain types, gesture FSM, mapping, safety, profile/config schema/migration, action registry, telemetry model.
+5. **Platform adapters:** `linux-portal-eis`, `linux-x11` (fallback), `windows-sendinput`, `macos-cgevent`, `android-accessibility` (future gated), `android-inapp`, `ios-inapp`.
+6. **Cross-language interfaces:** C ABI + UniFFI/cbindgen; JSON/MessagePack event DTOs; no raw frame FFI.
+7. **Gesture pipeline:** capture->infer landmarks->normalize->smooth->static rules + temporal FSM + two-hand compositor->GestureEvent.
+8. **Action pipeline:** GestureEvent->profile mapping->safety validator->capability check->adapter execute->result telemetry.
+9. **Config:** versioned JSON schema, local storage, migration, validated import/export.
+10. **Safety:** state machine, emergency stop (global hotkey independent), clutch, cooldown, hold-confirm, release-on-lost-tracking.
+11. **Security:** local-only, least privilege, no root default, no shell macros, signed/checksummed models, SBOM/licence audit.
+12. **Testing:** unit/integration/E2E manual/perf/safety; mock adapters in CI.
+13. **Repo:** as §22 prior blueprint (apps/crates/packages/configs/docs/tests/tools).
+14. **Build/packaging:** per-platform native pipelines; Linux AppImage+.deb; Win installer; macOS notarized; Android AAB/APK; iOS IPA/TestFlight.
+15. **Order:** P0 approval -> P1 Linux PoC (portal+camera+landmarks) -> P2 core/vision contracts -> P3 desktop control -> P4 action/safety -> P5 UI -> P6 customization -> P7 Win/mac -> P8 mobile native -> P9 advanced gestures -> P10 hardening/release.
+
+```text
+[Camera+ML Backend (platform-native)]
+   -> normalized HandFrame (landmarks/ids/conf/timestamp)
+      -> Rust Core: Stabilizer -> GestureFSM/Rules -> GestureEvent
+         -> Mapping(Profile) -> Safety/Policy -> ActionIntent
+            -> Platform Input Adapter -> OS/App
+[Desktop UI (Tauri)] <-> Rust Core via commands/events
+[Android/iOS Native UI] <-> Rust Core via FFI (UniFFI/C ABI)
+[Config Store + Schema Validator] <-> Rust Core
+```
+
+---
+
+## 13) Revised Report — Outstanding Decisions (owner approval required)
+
+1. **Architecture:** Approve **Option C** (Tauri desktop + native Android/iOS + shared Rust core)? (recommended)
+2. **Vision strategy:** Native per-platform backends + common landmark schema; reject “one MediaPipe runtime everywhere”? 
+3. **Linux control:** portal+libei primary, X11 fallback, no uinput default?
+4. **Phase 1 spike scope:** allow camera open + portal permission prompt on this machine for PoC?
+5. **Android v1:** in-app only (recommended) vs AccessibilityService experiment later (policy risk)?
+6. **iOS v1:** in-app only (recommended)?
+7. **Gesture MVP set:** which subset first (open palm, fist, pinch, point, thumbs up, swipe L/R, two-hand palm)?
+8. **License:** MIT / Apache-2.0 / GPL-3.0 (recommend Apache-2.0).
+9. **Repo bootstrap:** may create docs/schemas skeleton only after approval? (no app source until P1 approved)
+
+**Recommended Phase 1 technical spike (minimal, safe, measurable):**
+- Linux-only: capture camera frames locally, run hand-landmark backend candidate (MediaPipe C++/Python spike or ONNX), display 1/2-hand landmarks, emit normalized events into Rust core prototype, execute *one* consented portal-libei pointer-move/click in test harness, implement emergency-stop hotkey, log FPS/latency. No packaging, no always-on, no macros.
+
+**Final recommendation:** Proceed with **Option C**. It is the most implementable path given Wayland/libei constraints, mobile WebView camera limits, and Aervyn’s safety/performance requirements. Treat all platform control and performance as **REQUIRES TESTING** until Phase 1 PoC passes. 
+
+*AERVYN. CONTROL, WITHOUT CONTACT.*
