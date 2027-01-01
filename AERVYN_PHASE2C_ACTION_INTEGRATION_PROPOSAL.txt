@@ -1,0 +1,479 @@
+# AERVYN Phase 2C — Gesture-to-Action Integration: Architecture Proposal
+
+**Status:** Read-only architecture inspection complete. **Zero source files have been created or modified.** Phase 2B dynamic gesture recognition is accepted and treated as frozen. No live camera, pointer, portal, or desktop-input tests are proposed for this phase.
+
+---
+
+## 1. Current Architecture Findings
+
+### 1.1 Where gesture recognition runs today
+`worker.py` **never sends `GestureEvent` over IPC** (`WORKER_TYPES` in `/home/pawankumarg/Projects/Aervyn/vision/protocol.py:13-22` permits it, but the worker only emits `LandmarkPacket`, `TrackingStatus`, perf, and diagnostic messages). All Python gesture recognition runs **in the host process** after `stream.recv()` deserializes a `LandmarkPacket` dict:
+
+- `/home/pawankumarg/Projects/Aervyn/vision/phase2a_gesture_probe.py`: `process_worker_message` (`:49-88`), `handle_message` (`:172`) calls `StaticGestureRecognizer.recognize(packet)` and iterates `result.events`.
+- `/home/pawankumarg/Projects/Aervyn/vision/phase2b_gesture_probe.py`: `process_worker_message` (`:106-158`) calls `DynamicGestureRecognizer.recognize(message)` and emits each `DynamicGestureEvent` (`:153-154`). Lifecycle helpers in `DynamicGestureProbe` (`:161`): `start_worker` (`:176`, `mkdtemp` + AF_UNIX socket + `sandbox.build_command` + `MessageStream`), `shutdown_worker` (`:197`, sends `{"type": "Shutdown", "seq": 1}` then terminate/`wait(5)`/kill), `cleanup` (`:227`), `handle_message` (`:239`), `run` (`:264`).
+
+**Consequence:** The clean consumption seam for Phase 2C is **in-process in the host**, immediately downstream of `result.events` from the two Python recognizers. Recognition stays decoupled from desktop input because the mapping engine consumes plain event records and emits action intents to a separate executor interface. Nothing needs to go through worker IPC or Rust FFI.
+
+### 1.2 The three existing gesture-event representations do not match each other
+
+| Source | Type & location | Fields / behavior | Gap vs. others |
+|---|---|---|---|
+| Static (Python Phase 2A) | `RecognitionEvent` — `vision/gesture_recognition.py:121-131` | `gesture, state, hand_id, handedness, hand_count, confidence, timestamp_us, duration_us, reason=""` | No `category`, `seq`, `type`, or `to_dict()`. `GESTURE_NAMES` (`:10`) is `OpenPalm, ClosedFist, Pinch, IndexPointing` — **never emits `ThumbsUp`**. |
+| Dynamic (Python Phase 2B) | `DynamicGestureEvent` — `vision/dynamic_gesture_recognition.py:124-144` | Adds `direction, displacement_x/y, displacement_palm, velocity_palm_s, straightness, category="Dynamic", reason`, `.to_dict()` | Extra keys + missing `seq`/`type` fail strict wire validation. |
+| Wire protocol | `GestureEvent` — `vision/protocol.py:75-87`, `validate_message` (`:330-356`), `_require_keys` (`:177-182`) | Exact keys `type, seq, timestamp_us, gesture, category, state, hand_id, handedness, hand_count, confidence, duration_us` | Rejects `reason` and `direction` as extra keys; requires `type` and strictly increasing `seq` (`MessageStream.recv` `:540-548`). `GESTURES` (`:32-44`) has 9 names incl. `ThumbsUp` and all 4 `Swipe*`. |
+
+**Trap to avoid:** `vision/parent.py:219` builds `{"type": "GestureEvent", "seq": 1, **event}` with a hardcoded `seq: 1` and validates locally, then only renders/logs it. Reusing that pattern over `MessageStream` fails on the second message due to sequence monotonicity. Phase 2C should therefore **not** route actions through `protocol.GestureEvent` serialization; it needs a dedicated in-process event contract.
+
+### 1.3 Recognizer emission semantics (why trigger states matter)
+- **Static** (`StaticGestureRecognizer` `gesture_recognition.py:346`, `recognize` `:390`, lifecycle `:542-690`):
+  - `Started` once per candidate (`:671-677`); `Recognized` after `confirm_frames=3` (`:680-690`); `Held` deduped to at most once per hold (`:577-581, 601-613`).
+  - `_release` (`:542-567, 616-638`) emits **`Released` immediately followed by `Completed` (reason `"gesture_changed"`) or `Invalidated` at the exact same `timestamp_us`**. So `Completed` for static gestures is a *release* signal, not a hold-confirmation signal.
+  - Per-slot cooldown `cooldown_us=250_000` (`:653-661`) applies only to same-gesture refire on that slot; `reset()` (`:353-355`) wipes cooldowns and `_last_ts`.
+  - Slot index is not stable hand identity: `hand_id` in Python recognizers tracks slot/list position, and `reset()` clears all state.
+- **Dynamic** (`DynamicGestureRecognizer` `dynamic_gesture_recognition.py:417`, event ctor `:630`):
+  - Emits **only** `Started`, `Completed`, `Invalidated` (never `Recognized`/`Held`/`Released`).
+  - `Started` is a **low-threshold candidate** (`candidate_min_palm=0.25`) that can still end in `Invalidated`; `Completed` means the swipe passed displacement/velocity/straightness validation.
+  - `cooldown_us=350_000` and `rearm_window_us=120_000` (`:50-52`) are wiped by `reset()`.
+
+### 1.4 Rust engine & `GestureCore` bridge (not on the Python probe path)
+- `vision/gesture_core.py:217-272` wraps the Rust C ABI; `process(packet)` returns dicts shaped like `GestureEvent` minus `type`/`seq`, with 9 gestures including `ThumbsUp` (`:16-26`). Used only by `vision/parent.py:198-222` (legacy OpenCV preview parent).
+- `crates/aervyn-core/src/engine.rs`: `SystemState` has 8 states including `EmergencyStop` (`:4-14`). `emergency_stop` (`:136-141`) only increments a `release_events` counter and returns an `InputReleasePolicy` struct — **nothing consumes the policy**. `process` is gated on `state == Active` (`:143-153`). Recognizers reset on state transitions (`:121-131`). **There is no mapping, profile, or action code in Rust.**
+- `crates/aervyn-core/src/gestures.rs:407-414` implements all 4 swipes; `GestureId` has 9 variants (`:4-13`).
+- **Implication:** If both Rust `SwipeDetector` and Python `DynamicGestureRecognizer` ran in one host, a swipe could emit two `Completed` events. Phase 2C probes must run **exactly one recognizer per category** and make **no Rust changes**.
+
+### 1.5 Safety, arming, pause, emergency-stop, and cooldown mechanisms today
+`/home/pawankumarg/Projects/Aervyn/vision/pointer_control.py` is the authoritative safety reference:
+- `ControlState(str, Enum)` (`:29-37`): `STOPPED, INITIALIZING, PERMISSION_REQUIRED, ARMED, ACTIVE, PAUSED, TRACKING_LOST, ERROR`. **There is no `EMERGENCY_STOP` state.** Emergency stop is a separate boolean `self._emergency_latched` plus forced `PAUSED`.
+- Transition table `set_state` (`:250-285`): `PAUSED` can only go to `ARMED` (not directly `ACTIVE`); `ACTIVE` is blocked while `_emergency_latched` (`:267-269`); leaving `ACTIVE` cancels watchdog and clears motion reference (`:278-281`).
+  - **Quirk 1:** `set_state(STOPPED)` silently clears `_emergency_latched` (`:282-283`).
+- `arm()` (`:287-293`) enters `ARMED` only (never `ACTIVE`) and refuses if latched. `activate()` (`:317-340`) requires `ARMED` + not latched + calibration + watchdog hooks. `pause()` → `PAUSED` (`:342-343`).
+- `emergency_stop()` (`:345-359`) forces latch + `PAUSED` from anywhere. `clear_emergency()` (`:361-366`) only works from `PAUSED`, clears latch, and **stays `PAUSED`** (does not resume).
+- `can_dispatch()` (`:495-496`) is `state == ACTIVE and not _emergency_latched` — a separate gate from `arm`/`activate`, so callers must explicitly pass `can_dispatch` (or equivalent).
+- Config freshness/budget fields (`PointerConfig` `:44-85`): `min_confidence=0.5`, `max_landmark_age_us=250_000`, `max_future_skew_us=250_000`, `max_step_px=35.0`, `dispatch_hz_limit=60.0`, `max_test_duration_s=10.0`. Uses an injected monotonic `now` clock (`:128`).
+
+`/home/pawankumarg/Projects/Aervyn/vision/phase12_pointer_parent.py` is the reference host wiring:
+- GlobalShortcuts emergency stop: `APP_ID="com.example.AervynDev"`, `DEFAULT_SHORTCUT="CTRL+SHIFT+Escape"`, shortcut id `aervyn_emergency_stop` (`:25-26, 122-131`).
+- `on_activated` (`:134-144`) calls `controller.emergency_stop("emergency_shortcut")` (`:138`) and runs preflight; requires `activated >= 1` before consent (`:210-212`). `on_deactivated` **never resumes** (`:146-149`). Permission grants never clear latch (`:217-220`).
+- **Quirk 2:** `cmd_arm` auto-calls `clear_emergency()` (`:244-246`).
+- `cmd_start` (`:253-278`) requires calibrated + `rd_session` + `ARMED` + fresh landmark + rebase before `activate()`.
+- **Quirk 3:** `on_stdin` returns `True` on EOF (`:158-159`), so closing stdin leaves the loop spinning. Signals SIGINT/SIGTERM → `cmd_quit` (`:101-102`).
+- `handle_packet` (`:307-379`) uses only `landmarks[8]` (`:324`) and runs **no gesture recognizers**. Tracking lost on empty-hand streak (`:312-318`); recovery requires 2 confirm frames + rebase and jumps straight back to `ACTIVE` (`:343-361`). IPC error/EOF → `mark_error` (`:293-301`).
+
+### 1.6 Desktop-input / portal capabilities today
+`/home/pawankumarg/Projects/Aervyn/vision/portal_backend.py`:
+- **Only input injection method is `notify_pointer_motion`** (`:312-323`). `DEVICE_KEYBOARD=1` exists (`:22`) but is unused; `select_pointer_devices` passes `types=DEVICE_POINTER` (`:288-298`) and `RemoteDesktopState` tracks only `pointer_allowed` (`:62-68`). **No keyboard combo, mouse button/click, scroll, or media-key injection exists anywhere in the codebase.**
+- GlobalShortcuts methods exist and are reusable read-only: `create_global_shortcuts_session` (`:213-229`), `bind_shortcut` (`:231-245`), `list_shortcuts` (`:247-252`).
+- `PortalBackend` uses a private D-Bus connection with `Register` first (`:119-144`), synchronous `call_sync` with 10s timeout (`:119-125`), and `bind_shortcut`/`_call_request` (`:164-210`) runs a **nested `GLib.MainLoop`** with up to 120s timeout. Steady-state code must pump `GLib.MainContext.default().iteration(False)` non-blockingly rather than running a second main loop.
+
+### 1.7 Blueprint requirements
+- `AERVYN_PHASE0_BLUEPRINT.txt`:
+  - `:105` — `InputActionAdapter` returns capability/permission errors rather than silently falling back.
+  - `:130-139` — allowlisted action types, pipeline `event -> profile mapping -> safety validator -> capability check -> adapter`, named profiles, import dry-run preview, and **conflict detection**.
+  - `:145-146` — strict schema validation, allowlists, **no scripts, size limits, no shell macros**.
+  - `:188, :191` — mock camera→events→intents and fake adapters in CI.
+  - `:213` — false-positive mitigations (confidence + hold + cooldown + clutch + emergency stop).
+- `AERVYN_PHASE0_REFINED_ARCHITECTURE.txt:263` — `GestureEvent -> profile mapping -> safety validator -> capability check -> adapter execute -> result telemetry`; `:265-266` — no shell macros, mock adapters in CI.
+- None of this mapping/profile/action layer exists in code yet.
+
+---
+
+## 2. Proposed Event and Mapping Contracts
+
+All contracts live in one pure-Python module with **zero OS, portal, pointer, recognizer, or subprocess imports** (enforced by AST tests).
+
+### 2.1 Input event normalization (`GestureTrigger`)
+Three event shapes exist, so normalize them into one frozen, in-process-only dataclass (never sent over IPC):
+
+```python
+@dataclass(frozen=True)
+class GestureTrigger:
+    gesture: str            # in protocol.GESTURES (9 names)
+    category: str           # "Static" or "Dynamic"
+    state: str              # in protocol.GESTURE_STATES
+    hand_id: int            # >= 0 (audit only, never used as stable identity)
+    handedness: str         # in protocol.HANDEDNESS
+    hand_count: int         # 0..2
+    confidence: float       # finite, 0.0..1.0 (bool rejected)
+    timestamp_us: int       # >= 0
+    duration_us: int        # >= 0
+    reason: str = ""        # <= 128 chars, no NUL (audit only)
+    source: str = ""        # <= 32 chars, e.g. "python_static", "python_dynamic", "wire"
+```
+
+Adapters:
+- `GestureTrigger.from_static(ev: RecognitionEvent, source="python_static")` → sets `category="Static"`.
+- `GestureTrigger.from_dynamic(ev: DynamicGestureEvent, source="python_dynamic")` → uses `ev.category` (verified `"Dynamic"`).
+- `GestureTrigger.from_wire_dict(msg: dict)` → for dicts that have already passed `protocol.validate_message`; drops nothing required and synthesizes `reason=""`.
+
+Validation cross-checks `category` against `gesture`: `SwipeLeft/SwipeRight/SwipeUp/SwipeDown` ↔ `Dynamic`; `OpenPalm/ClosedFist/Pinch/IndexPointing/ThumbsUp` ↔ `Static`. Mismatch raises `ContractValidationError(ValueError)`. We use `protocol.GESTURES` as the gesture universe, so `ThumbsUp` is representable at the contract level even though Python Phase 2A does not currently emit it.
+
+### 2.2 Fixed trigger states (not a config knob)
+A binding fires **only** on:
+- **Static → `state == "Recognized"`** (gesture held for `confirm_frames`). `Started`, `Held`, `Released`, static `Completed`, and `Invalidated` are recorded as `ignored` with reason `not_trigger_state` and never reach cooldown or dispatch.
+- **Dynamic → `state == "Completed"`** (validated swipe completion). `Started` (abortable candidate) and `Invalidated` are ignored with `not_trigger_state`.
+
+This eliminates the static `Released`+`Completed` double-event hazard and the dynamic `Started` false-trigger hazard by construction.
+
+### 2.3 Action allowlist (`ActionType` and `ActionSpec`)
+Closed enum `ActionType(str, Enum)` with **5 members** — no arbitrary strings:
+
+| `ActionType` value | Payload fields (exact) | Execution path | Notes |
+|---|---|---|---|
+| `control.pause` | none | **Engine-internal** | Transitions engine to `PAUSED` immediately. Bypasses cooldown, global interval, batch cap, and resume guard. Still checks `min_confidence` so noise cannot pause accidentally (`min_confidence` only filters low-confidence noise). Never sent to external executor. |
+| `profile.activate` | `profile_id` (slug) | **Engine-internal** | Switches `active_profile` to an already-loaded profile in `ProfileSet`. **Applied after the current batch finishes** (non-reentrant). Allowed only when engine is `ACTIVE` and not emergency-latched. Never clears emergency latch or cooldown history. |
+| `key.combo` | `keys` (1–4 strings) | `executor.execute(intent)` | Each key ∈ `ALLOWED_KEY_NAMES` (`a`–`z`, `0`–`9`, `ctrl`/`shift`/`alt`/`super`, `enter`, `escape`, `tab`, `space`, `backspace`, `delete`, arrows, `home`, `end`, `pageup`, `pagedown`, `f1`–`f12`, `volumeup`, `volumedown`, `mute`). **Exactly 1 non-modifier + 0–3 distinct modifiers**, canonicalized to modifiers-sorted-first + key. |
+| `mouse.click` | `button` | `executor.execute(intent)` | `button ∈ {"left", "right", "middle"}`. Atomic click intent only — no separate down/up, drag, or position actions → cannot leave a button logically held. |
+| `media.command` | `command` | `executor.execute(intent)` | `command ∈ {"play_pause", "next", "previous", "volume_up", "volume_down", "mute"}`. |
+
+**Explicitly excluded from the schema:**
+- `shell`, `command`, `exec`, `script`, `code`, `path` fields — **do not exist on `ActionSpec`** (note: `command` is an internal Python field name on `ActionSpec` only for `media.command`'s closed enum token; profile JSON/TOML key for media is `"media_command"` to avoid any confusion with shell commands, see below). Unknown keys fail exact-key validation. No `subprocess` import exists in the engine.
+  - *Profile wire-format clarity:* in JSON/TOML, action objects use `"type"` (`"control.pause"`, `"profile.activate"`, `"key.combo"`, `"mouse.click"`, `"media.command"`) plus exactly one of `"keys"` (list of key strings), `"button"`, `"media"` (`play_pause`/`next`/`previous`/`volume_up`/`volume_down`/`mute`), or `"profile"` (slug) respectively — so `"command"`, `"exec"`, `"script"`, and `"shell"` keys are unconditionally rejected with zero ambiguity. `ActionSpec.command` remains the internal dataclass attribute mapped to/from the `"media"` JSON key.
+- `app.launch` — deferred (process execution / launcher policy out of scope).
+- `macro.sequence` — deferred (multi-step sequences need cancellation tokens, per-step timeouts, and emergency unwind semantics not designed yet).
+- `control.arm`, `control.activate`/`resume`, `control.clear_emergency` — **gestures can never arm the engine, activate/resume from `PAUSED`, or clear the emergency latch.** Only explicit host controls (stdin command, signal handler, optional global hotkey, API call by host) can do those.
+
+Frozen `ActionSpec`:
+```python
+@dataclass(frozen=True)
+class ActionSpec:
+    action_type: ActionType
+    keys: tuple[str, ...] = ()
+    button: str = ""
+    command: str = ""       # media command token only; serialized as JSON key "media"
+    profile_id: str = ""
+```
+Strict cross-field validation (`keys` non-empty only for `key.combo`, `button` only for `mouse.click`, `command` only for `media.command`, `profile_id` only for `profile.activate`, and required for those types). `to_dict()` emits minimal per-type keys (`type` plus `keys` / `button` / `media` / `profile`); `from_dict()` rejects missing/extra keys.
+
+### 2.4 Bindings and profiles (`GestureBinding`, `ActionProfile`, `ProfileSet`)
+`GestureBinding` (frozen):
+- `binding_id: str` — `^[A-Za-z0-9_.-]{1,64}$`, unique within profile.
+- `gesture: str` — ∈ `protocol.GESTURES`.
+- `category: str` — derived from `gesture`; if present in JSON/TOML it must match (else reject).
+- `handedness: str = "Any"` — `"Any"` | `"Left"` | `"Right"`. (`"Unknown"` handedness events match `"Any"` only, never `"Left"`/`"Right"`.)
+- `action: ActionSpec`
+- `enabled: bool = True` — strict `type(v) is bool` (rejects `0`/`1`).
+- `min_confidence: float = 0.6` — finite `0.0..1.0`.
+- `cooldown_us: int = 1_000_000` — integer `0..10_000_000` (0..10s).
+- `context: str = "default"` — `^[a-z0-9_-]{1,32}$` (reserved for future sub-contexts; only `"default"` active in Phase 2C).
+
+`ActionProfile` (frozen):
+- `schema_version: int = 1` (strict int `1`)
+- `name: str` — `^[a-z][a-z0-9_-]{0,31}$`
+- `description: str = ""` — ≤128 chars
+- `bindings: tuple[GestureBinding, ...]` — 0..64 bindings
+- `validate()` checks:
+  - unique `binding_id`s;
+  - **static conflict detection (blueprint `:138`):** two enabled bindings conflict if `gesture`, `context`, and handedness sets overlap (`"Any"` overlaps both `"Left"` and `"Right"`). Any conflict → `ProfileValidationError` at load time, so **zero runtime arbitration/tie-breaking ambiguity** is ever needed.
+
+`ProfileSet` (frozen):
+- `schema_version: int = 1`, `active_profile: str`, `profiles: tuple[ActionProfile, ...]` (1..16 profiles, unique names).
+- `active_profile` must name a profile in the set, and every `profile.activate` `profile_id` in any binding must reference a profile in the set (no dangling targets).
+
+**Starter profiles (`starter_profiles()` in code — writes no config files to disk):**
+- `"default"` — **0 bindings** (fail-safe out of the box; recognition runs, nothing dispatches).
+- `"presentation"` (opt-in example) — `SwipeRight` → `key.combo("right")`, `SwipeLeft` → `key.combo("left")`, `OpenPalm` → `control.pause`.
+- `"media"` (opt-in example) — `SwipeRight`/`SwipeLeft` → `media.command("next")`/`"previous"`, `SwipeUp`/`SwipeDown` → `"volume_up"`/`"volume_down"`, `ClosedFist` → `media.command("play_pause")`.
+Even when example bindings are enabled, external actions go to `RecordingActionExecutor` by default (`simulated=True`). `control.pause` and `profile.activate` genuinely update engine state.
+
+### 2.5 Profile import, size limits, and migration seam
+Pure functions in `gesture_action_engine.py`:
+- `load_profiles_json(text: str) -> ProfileSet`
+- `load_profiles_toml(text: str) -> ProfileSet` (Python 3.14 stdlib `tomllib` — **zero installs**; wraps `tomllib.TOMLDecodeError` in `ProfileValidationError`)
+- `load_profiles_data(data: dict) -> ProfileSet` (pure dict validation — also serves as the **dry-run import preview** returning normalized profiles + conflict summary without touching engine state)
+- `load_profiles_file(path: str | Path) -> ProfileSet` — reads only the explicit path given by caller (no auto-discovery of home files); selects JSON/TOML by suffix (`.json` or `.toml`, else reject); checks file size **before reading** and content length before parsing.
+- `migrate_profile_dict(raw: dict) -> dict` — v1 passthrough; unknown/future `schema_version` raises `ProfileValidationError(reason="unsupported_schema_version")` (explicit seam for v2 migration later, never silent coercion).
+
+Security limits:
+- `MAX_PROFILE_BYTES = 64 * 1024` (64 KiB), `MAX_PROFILES = 16`, `MAX_BINDINGS_PER_PROFILE = 64`.
+- JSON parsed with `object_pairs_hook` that **rejects duplicate keys**, and `parse_constant` that **rejects `NaN`/`Infinity`**.
+- Reject excessive nesting (depth > 16, plus `RecursionError` caught and wrapped as `ProfileValidationError`).
+- Exact key-set validation at every object level (top-level `ProfileSet`, profile, binding, action); bounded string lengths; no NUL/control characters in strings.
+- **Never dispatch via `getattr(module, name)` from profile strings.** `type` maps only through `ActionType(value)` and explicit `if/elif` branches per enum member.
+- `engine.apply_profiles(profile_set, activate_name=None)` is **transactional**: validates the entire `ProfileSet` before swapping; a failed load leaves active profile, engine state, emergency latch, and cooldown history untouched. Successful load preserves cooldown memory and emergency latch and emits an audit record (`profile_loaded`).
+- No cryptographic signing in v1 (local explicit-path user config only, never fetched over network).
+
+JSON `ProfileSet` file format (exact key sets):
+```json
+{
+  "schema_version": 1,
+  "active_profile": "presentation",
+  "profiles": [
+    {
+      "name": "presentation",
+      "description": "Slide navigation (simulated)",
+      "bindings": [
+        {
+          "binding_id": "next_slide",
+          "gesture": "SwipeRight",
+          "handedness": "Any",
+          "enabled": true,
+          "min_confidence": 0.6,
+          "cooldown_us": 1000000,
+          "context": "default",
+          "action": {"type": "key.combo", "keys": ["right"]}
+        },
+        {
+          "binding_id": "pause_actions",
+          "gesture": "OpenPalm",
+          "action": {"type": "control.pause"}
+        }
+      ]
+    }
+  ]
+}
+```
+(`schema_version` inside each profile dict is optional on input, defaulting to `1`, and always emitted by `to_dict()`; `category`, `handedness`, `enabled`, `min_confidence`, `cooldown_us`, `context` are optional with the defaults listed above; if supplied, all must validate and `category` must match `gesture`.)
+
+### 2.6 Execution seam (decoupled from recognition)
+`ActionExecutor` (Protocol / ABC):
+- `capabilities() -> frozenset[str]` — subset of `{"key.combo", "mouse.click", "media.command"}`.
+- `execute(intent: ActionIntent) -> ActionResult` — performs one action, returns result; must be side-effect-free in Phase 2C default implementation.
+- `close() -> None`.
+
+`RecordingActionExecutor(max_records=256)` — **default everywhere in Phase 2C**:
+- Appends `intent` to a bounded `collections.deque(maxlen=256)`.
+- Returns `ActionResult(ok=True, simulated=True, detail="recorded")`.
+- Makes **zero** OS calls, D-Bus calls, socket writes, or subprocess calls. Exposes `.records` (tuple snapshot of `deque`) for tests and inspection.
+
+Frozen dataclasses:
+- `ActionIntent`: `profile: str`, `binding_id: str`, `action: ActionSpec`, `trigger: GestureTrigger` (+ `.to_dict()` for JSON audit logs).
+- `ActionResult`: `ok: bool`, `simulated: bool`, `detail: str = ""` (≤200 chars, sanitized).
+- `ActionDecision` (audit record, appended to bounded `deque(maxlen=audit_capacity)` and forwarded to optional `on_audit(decision)` callback):
+  - `timestamp_us`, `monotonic_us`, `profile`, `state` (engine state at decision), `binding_id`, `gesture`, `category`, `event_state`, `handedness`, `hand_id`, `confidence`, `action_type`, `outcome` ∈ `{"executed", "simulated", "rejected", "ignored"}`, `reason` (closed reason-code string), `simulated: bool`.
+  - **No landmarks or image data** ever stored in audit. (`executed` is used for real internal engine transitions `control.pause`/`profile.activate` with `simulated=False`; external executor dispatches use `executed` if `result.simulated` is False or `simulated` if `result.simulated` is True — keeping `simulated` honest.)
+
+### 2.7 Safety state machine (`ActionEngineState`, `SafetyGateConfig`, `GestureActionEngine`)
+`ActionEngineState(str, Enum)` — string values **identical to `ControlState`** so semantics align 1:1 with `PointerController`, plus separate `_emergency_latched: bool` (same model as `pointer_control.py`, never an extra enum value):
+`INITIALIZING, PERMISSION_REQUIRED, ARMED, ACTIVE, PAUSED, TRACKING_LOST, STOPPED, ERROR`.
+
+Host-only methods (no gesture can invoke these except `control.pause`):
+- `arm()` → `ARMED` only from `{INITIALIZING, PERMISSION_REQUIRED, PAUSED, TRACKING_LOST, ARMED}` and **only if not `_emergency_latched`**. Never transitions directly to `ACTIVE`. Returns `bool` (True if transitioned/allowed, False if refused).
+- `activate()` → `ACTIVE` **only** from `ARMED` and not latched. Returns `bool`. Sets `_active_since_mono = now()` so `resume_guard_us` applies on every entry into `ACTIVE` (including fresh arm).
+- `pause()` → `PAUSED` (from any non-`STOPPED` state; preserves cooldown history). Returns `bool`.
+- `emergency_stop(reason="emergency_stop")` → **from any state, unconditionally**: sets `_emergency_latched = True` and state `PAUSED` immediately, bypassing all gates, cooldowns, and batch logic.
+- `clear_emergency()` → host-only, allowed **only from `PAUSED`**, clears `_emergency_latched`, **stays `PAUSED`** (host must call `arm()` then `activate()`). Returns `bool`.
+- **Deliberate hardening vs. `PointerController`:** entering `STOPPED` does **not** clear `_emergency_latched` (unlike `pointer_control.py:282-283`), and there is no `arm` auto-clear of the latch (unlike `phase12_pointer_parent.py:244-246`). An explicit `clear_emergency()` call is always required. `stop()` host-only method transitions to `STOPPED` (preserving latch) and is never exposed to gestures.
+- `mark_tracking_lost()` → `TRACKING_LOST` (from `ACTIVE`/`ARMED`). `notify_tracking_recovered()` → moves only to `ARMED`, **never `ACTIVE`** (stricter than `pointer_control.py:417-438` and `phase12_pointer_parent.py:343-361`, preventing surprise resumption of gesture actions on brief hand re-entry).
+- `mark_error()` → `ERROR`. `reset()` clears only transient batch bookkeeping — **never clears `_emergency_latched` or cooldown timestamps**.
+- Read-only properties: `state -> ActionEngineState`, `emergency_latched -> bool`, `active_profile -> ActionProfile`, `profile_names -> tuple[str, ...]`.
+
+`SafetyGateConfig` (frozen, validated):
+- `global_min_interval_us: int = 150_000` (min 150ms between external dispatches regardless of gesture/type — bounds rapid alternation between different bindings)
+- `resume_guard_us: int = 500_000` (500ms quiet period after entering `ACTIVE` before any external binding can fire — prevents a gesture already held during `start` from immediately firing)
+- `max_event_age_us: int = 250_000` (reject stale events; matches `PointerConfig.max_landmark_age_us`)
+- `max_future_skew_us: int = 250_000` (reject future-dated events)
+- `max_actions_per_batch: int = 2` (1..8; if a single frame yields multiple trigger events, process highest `confidence` first, tie-broken by input order, and ignore excess external actions with `batch_limit`; `control.pause` is exempt)
+- `audit_capacity: int = 256` (`>= 16`)
+
+**Clocks injected into `__init__`:**
+- `now: Callable[[], float] = time.monotonic` — monotonic clock for all cooldowns, global interval, and resume guard.
+- `timestamp_now_us: Callable[[], int]` — wall/packet-clock timestamp source in microseconds for freshness checks of `trigger.timestamp_us` (defaults to `lambda: int(now() * 1_000_000)` for tests where both share the injected clock; the probe explicitly passes the matching clock for worker `timestamp_us` — see risk 5.4).
+
+**Gate order inside `process_events(events: Iterable[GestureTrigger]) -> list[ActionDecision]`:**
+0. Snapshot active profile at batch entry; collect deferred `profile.activate` requests and apply at most one (first valid in confidence order) after the batch completes.
+1. Validate/coerce `GestureTrigger` (non-`GestureTrigger` items rejected in audit as `rejected`/`invalid_event`).
+2. Category trigger-state filter: Static `!= "Recognized"` or Dynamic `!= "Completed"` → `ignored` (`not_trigger_state`).
+3. Binding lookup in active profile by `(gesture, context="default")` → none or `enabled=False` → `ignored` (`no_binding` / `binding_disabled`).
+4. `handedness` match (`Any` matches all; else exact) → `ignored` (`handedness_mismatch`).
+5. `confidence >= binding.min_confidence` → else `rejected` (`low_confidence`).
+6. **`control.pause` fast path:** bypasses steps 7–13 (even if emergency-latched, pausing is always safe/idempotent); transitions engine to `PAUSED` (if not already `PAUSED`/`STOPPED`), emits `executed` (`simulated=False`, `reason="control_pause"`), and never clears `_emergency_latched`. Records no cooldown so pause always works.
+7. `profile.activate`: requires engine `ACTIVE` and not `_emergency_latched` and outside `resume_guard_us` → else `ignored` (`profile_switch_not_allowed`). Valid → queue for post-batch switch.
+8. Timestamp freshness check (`max_event_age_us`, `max_future_skew_us` via `timestamp_now_us()`) → `rejected` (`stale_event` / `future_event`).
+9. Engine state check: must be `ACTIVE` and not `_emergency_latched` → `rejected` (`not_active` or `emergency_latched`).
+10. Resume guard: `now() - _active_since_mono >= resume_guard_us / 1e6` → `rejected` (`resume_guard`).
+11. Per-trigger cooldown: key is **`(gesture, canonical_action_signature)`** where `canonical_action_signature` is derived from the `ActionSpec` fields (e.g. `("key.combo", ("ctrl", "c"))`), **not `binding_id` or `hand_id`**. Checked against monotonic `now()` using binding's `cooldown_us` → `rejected` (`cooldown_active`).
+    - **Cooldown timestamps are written only on actual dispatch** (after executor/capability success or simulation), never on rejection.
+12. Rate/burst checks: `global_min_interval_us` elapsed since last external dispatch → `rejected` (`rate_limited`); per-batch dispatched external count `< max_actions_per_batch` → `rejected` (`batch_limit`).
+13. Capability check: for external actions, `action_type.value in executor.capabilities()` → else `rejected` (`capability_unavailable`) — explicit error, **never** falls back to another mechanism (blueprint `:105`).
+14. Execution inside `try ... except Exception`:
+    - External executor: `result = executor.execute(intent)`. If `result.ok` is True → cooldown/global-interval timestamps updated, audited `simulated` (when `result.simulated`) or `executed`. If `result.ok` is False → audited `rejected` (`executor_refused`), cooldown **not** updated.
+    - On any exception from `executor.execute` (or `capabilities()`): catch `Exception`, audit `rejected` with `reason="executor_error"`, and **fail-closed transition engine to `PAUSED`** (safe halt without latching emergency, so host can deliberately re-arm).
+15. Post-batch step: apply at most one deferred `profile.activate` (if engine is still `ACTIVE` and not latched at end of batch — e.g., an external `control.pause` earlier in the batch or an executor failure cancels pending profile switch with `profile_switch_cancelled`). Switch updates `active_profile` atomically and audits `executed` (`profile_activated`, `simulated=False`). Entering a new profile does **not** reset `resume_guard` or cooldown history.
+
+**Decoupling guarantee (tested via AST import audit):** `gesture_action_engine.py` imports only stdlib (`dataclasses`, `enum`, `json`, `math`, `re`, `time`, `collections`, `tomllib`, `pathlib`, `typing`) and `protocol` (`GESTURES`, `GESTURE_CATEGORIES`, `GESTURE_STATES`, `HANDEDNESS`, `MAX_HANDS`). It never imports `gi`, `socket`, `subprocess`, `ctypes`, `os.system`, `evdev`, `pointer_*`, `portal_*`, `gesture_recognition`, or `dynamic_gesture_recognition` — so recognition and desktop input are structurally separated and fake executors work in pure CI.
+
+---
+
+## 3. Recommended Implementation Sequence
+
+### Step 1 — Contracts, validation, and profile loaders (`gesture_action_engine.py`, part 1)
+Implement `ContractValidationError`, `ProfileValidationError` (subclass `ValueError`), `GestureTrigger` + 3 adapters, `ALLOWED_KEY_NAMES` & canonicalization, `ActionType`, `ActionSpec`, `GestureBinding`, `ActionProfile`, `ProfileSet`, conflict validation, `starter_profiles()`, and JSON/TOML/file loaders + `migrate_profile_dict` with 64 KiB / depth / duplicate-key / non-finite limits.
+- Static trigger states (`Recognized`) and dynamic trigger states (`Completed`) fixed by constants `_TRIGGER_STATES_BY_CATEGORY = {"Static": frozenset({"Recognized"}), "Dynamic": frozenset({"Completed"})}`.
+
+### Step 2 — Safety state machine and executor seam (`gesture_action_engine.py`, part 2)
+Implement `ActionEngineState`, `SafetyGateConfig`, `ActionIntent`, `ActionResult`, `ActionDecision`, `ActionExecutor`, `RecordingActionExecutor`, and `GestureActionEngine` (`process_events`, `arm`, `activate`, `pause`, `stop`, `emergency_stop`, `clear_emergency`, `mark_tracking_lost`, `notify_tracking_recovered`, `mark_error`, `apply_profiles`, `audit_log` bounded deque, `close`).
+- Pure in-memory, fully deterministic under injected `now` and `timestamp_now_us` fake clocks.
+
+### Step 3 — Engine unit tests (`tests/test_gesture_action_engine.py`) and run
+Target ~75–90 focused offline tests covering:
+- **Contract/schema:** all 5 `ActionType`s round-trip `to_dict`/`from_dict`; extra/missing keys rejected; `"shell"`, `"exec"`, `"script"`, `"command"` (raw), `"path"` keys in action dicts rejected; modifier rules (`key.combo` rejects 2 non-modifiers, duplicate modifiers, >4 keys, unknown keys like `f13` or strings with NUL/whitespace); cross-field `ActionSpec` checks; strict bool/int/float checks (`True` rejected for `int`/`float`, `NaN` rejected); `category`/`gesture` mismatch rejected in `GestureTrigger` and bindings.
+- **Profiles & conflicts:** `Any` vs `Left`/`Right` conflict matrix (including cross-handedness overlap and non-overlap of `Left` vs `Right`); disabled bindings do not conflict; duplicate `binding_id` rejected; `ProfileSet` unknown `active_profile` and dangling `profile.activate` target rejected; profile/binding count and name-length caps.
+- **Import security:** >64 KiB rejected before parse; duplicate JSON keys rejected; `NaN`/`Infinity` rejected; TOML parses equivalent fixture to same `ProfileSet`; TOML syntax errors wrapped; deep nesting (>16 levels and >2000-level bombs triggering `RecursionError`) wrapped in `ProfileValidationError` (not raw crash); `unsupported_schema_version` raised by `migrate_profile_dict` and loaders; file suffix other than `.json`/`.toml` rejected; AST check that engine source contains no `eval`/`exec`/`subprocess`/`os.system` and no `getattr` dispatch on profile strings.
+- **Starter profiles:** `"default"` has 0 bindings; all starter profiles validate cleanly; `ProfileSet` containing all starter profiles validates.
+- **Trigger states:** static `Started`/`Held`/`Released`/`Completed`/`Invalidated` all ignored; static `Recognized` fires; dynamic `Started`/`Invalidated` ignored; dynamic `Completed` fires; static `Released` + `Completed` same-`timestamp_us` pair produces zero dispatches; `ThumbsUp` static `Recognized` maps cleanly if a binding exists (contract-level support).
+- **Safety state machine & gates:** `arm` → `ARMED` only; `activate` only from `ARMED`; `PAUSED → activate()` refused; `pause()` preserves cooldowns; `emergency_stop()` from `ACTIVE`/`PAUSED`/`ARMED`/`STOPPED`/`TRACKING_LOST`/`ERROR` sets latch and `PAUSED`; `clear_emergency()` from non-`PAUSED` refused and stays `PAUSED` after success; `STOPPED` does not clear latch; `reset()` does not clear latch or cooldowns; `arm()` and `activate()` while latched refused.
+- **Cooldowns & rate limiting (monotonic `now`):** cooldown blocks refire within window and allows after `now` advance; rejection during cooldown does **not** extend cooldown; cooldown survives profile switch, `engine.reset()`, and simulated recognizer `reset()`; global interval enforced across two different gestures/actions; `resume_guard_us` blocks immediate external fire after `activate()` but never blocks `control.pause`; `max_actions_per_batch` picks highest confidence; future/stale timestamps rejected via `timestamp_now_us`.
+- **Execution & failure:** `RecordingActionExecutor` records exact intents with `simulated=True` and bounded deque length; `capabilities()` missing action → `rejected` `capability_unavailable` (no fallback call to `execute`); executor returning `ok=False` → cooldown not recorded; executor raising `RuntimeError` → audited `executor_error` and engine transitions to `PAUSED` without latching emergency; `control.pause` fires during cooldown, global rate limit, and resume guard.
+- **Transactional profile apply & `profile.activate`:** invalid profile load raises without changing `active_profile` or clearing latch/cooldowns; non-reentrant `profile.activate` applied after current batch (a later event in the same batch still uses the old profile); pending `profile.activate` cancelled if `control.pause` fires later in the same batch or engine no longer `ACTIVE` at batch end.
+- **Hygiene (AST):** `gesture_action_engine.py` has no `#` comments, all lines ≤100 chars, 4-space indentation, no forbidden imports.
+
+Run: `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest tests.test_gesture_action_engine -v` from `vision/`.
+
+### Step 4 — Camera-only dry-run action probe (`phase2c_action_probe.py`)
+New standalone probe modeled directly on `phase2b_gesture_probe.py` (`DynamicGestureProbe` structure), importing the accepted recognizers read-only without modifying them:
+- **Imports:** `StaticGestureRecognizer` (from `gesture_recognition`, defaults untouched), `DynamicGestureRecognizer` + `config_from_env` (from `dynamic_gesture_recognition`, defaults untouched), `protocol` (`MessageStream`, `WORKER_TYPES`), `sandbox` (`build_command`, `FORWARDED_ENV`), and `gesture_action_engine`. **Does not import `pointer_control`, `gesture_core` (Rust bridge), or `portal_backend` unless `--global-hotkey` is passed.**
+- **Constants:** `APP_ID = "com.example.AervynDev"`, `DEFAULT_SHORTCUT = "CTRL+SHIFT+Escape"`, `SHORTCUT_ID = "aervyn_emergency_stop"` (matching `phase12_pointer_parent.py:25-26`), `NOTE = "Camera-only dry-run gesture-to-action probe. Simulated desktop actions only."`.
+- **Lifecycle (identical safety hygiene to Phase 2B):** `mkdtemp(prefix="aervyn-action-ipc-")` (`0700` by default), AF_UNIX listener, `build_command`, `MessageStream(sock, WORKER_TYPES, "worker")`, non-blocking `sock`; `shutdown_worker()` sends `{"type": "Shutdown", "seq": 1}` on a fresh `MessageStream(self.sock, frozenset({"Shutdown"}), "parent")`, closes sockets, `terminate()` → `wait(5)` → `kill()`; `cleanup()` unlinks socket and `rmdir`s IPC dir and calls `engine.close()`.
+- **Recognition pipeline in `process_worker_message(message, static_rec, dyn_rec, engine, emit=None, state=None)` (pure & mockable, mirroring Phase 2B's patchable `emit=None` pattern so tests can patch module `log`):**
+  - Non-dict or unknown message type → ignored cleanly.
+  - `TrackingStatus` handling (implementing safety transitions in the probe/engine without importing `pointer_control`):
+    - `status` in `{"TrackingLost", "HandsLost"}` or `LandmarkPacket` with `state != "Tracked"` / `hand_count == 0` while engine is `ACTIVE` or `ARMED` → feed recognizers (their release/invalidation events are ignored by engine trigger states) and call `engine.mark_tracking_lost()`, logging `tracking_lost`. Consecutive empty-hand frames require `TRACKING_LOST_CONFIRM_FRAMES = 2` before `mark_tracking_lost()` so a single dropped detection frame does not flap state (matches `phase12_pointer_parent` empty-hands streak concept).
+    - Recovery: on packets with `state == "Tracked"` and `hand_count >= 1` while engine state is `TRACKING_LOST`, require `TRACKING_RECOVERY_CONFIRM_FRAMES = 2` consecutive tracked packets, call `recognizer.reset()` on both recognizers so stale mid-gap candidates cannot complete, then call `engine.notify_tracking_recovered()` (lands in `ARMED`, **never `ACTIVE`**) and log `tracking_recovered_to_armed`. Host must explicitly `start` again.
+    - `TrackingStatus` `status` in `{"CameraError", "ModelError", "Error"}` → `engine.mark_error()`, log `FAIL`, and return a signal for host to stop loop (`running=False`, `exit_code=1`).
+  - **Category-pruned recognition:** inspect `engine.active_profile.bindings` to see which categories are needed:
+    - Run `static_rec.recognize(packet)` if any enabled binding in active profile has `category == "Static"`.
+    - Run `dyn_rec.recognize(packet)` if any enabled binding in active profile has `category == "Dynamic"`.
+    - If `"default"` profile (0 bindings) is active, **skip both recognizers** — zero recognition overhead until the user opts into a profile. (Also call `recognizer.reset()` on a recognizer when switching from used → unused category so stale state does not accumulate while skipped.)
+    - Convert each event via `GestureTrigger.from_static` / `GestureTrigger.from_dynamic` and call `engine.process_events(triggers)`.
+    - Log `action_decision` JSON lines for `executed`/`simulated` outcomes and meaningful `rejected` reasons; dedupe repetitive `ignored`/`not_trigger_state` via a last-signature cache so logs stay readable.
+- **CLI flags (`parse_args`):**
+  - `--profiles <path>` (optional explicit JSON/TOML path, loaded before startup; invalid file → fail closed `exit_code=2` without starting worker)
+  - `--profile <name>` (optional initial profile name from loaded set; defaults to `"default"`)
+  - `--global-hotkey` (off by default)
+  - `--allow-missing-hotkey` (off by default; only takes effect together with `--global-hotkey`, explicitly opting out of fail-closed hotkey setup)
+- **Stdin commands (`handle_command(line) -> bool`, all host-only):**
+  - `status` — JSON snapshot of engine state, `emergency_latched`, active profile, available profiles, simulated intent count, `simulated_only: True`.
+  - `arm` — `engine.arm()` (never auto-clears emergency latch; if refused because latched, log explicit reason `emergency_latched`).
+  - `start` (alias `activate`) — `engine.activate()` (returns False if not `ARMED` or latched, with reason logged).
+  - `pause` — `engine.pause()`.
+  - `emergency` (or `stop_emergency`) — `engine.emergency_stop("stdin_emergency")`.
+  - `clear_emergency` — explicit separate command calling `engine.clear_emergency()` (host must still `arm` then `start`).
+  - `profile <name>` — switch active profile to an already-loaded profile via host-only engine method `select_profile(name)` (never activates engine, never touches latch or cooldowns, rejects unknown name with `False`).
+  - `load_profiles <path>` — explicit user file path only; calls `load_profiles_file`, prints dry-run summary (profile names, binding counts, conflicts if invalid) and applies via `engine.apply_profiles(...)` transactionally; never writes files.
+  - `quit` / `exit` / `q` — graceful shutdown (`running = False`).
+- **Stdin EOF & signals (fixing `phase12_pointer_parent.py` quirks):** `select` on `stdin` readable → if `stdin.readline()` returns `""` (EOF), **stop cleanly** (`running = False`, `exit_code = 0`) rather than spinning (`:158-159` bug avoided). SIGINT/SIGTERM handler sets `self.running = False` and calls `self.engine.emergency_stop("signal")` before loop exit cleanup in `finally`.
+- **Worker EOF / IPC errors:** `handle_message(None)` logs `FAIL` `worker_eof`, calls `engine.emergency_stop("worker_eof")`, sets `exit_code = 1`, returns `False` (matches Phase 2B `handle_message` returning `False` on EOF, plus emergency latch). Worker non-zero exit detected via `worker.poll()` also stops loop with `exit_code=1` and `emergency_stop("worker_exit")`.
+- **Optional `--global-hotkey` (default OFF):**
+  - Uses dependency injection for testability: constructor accepts `portal_factory: Callable[[], object] | None = None` and `main_context: object | None = None`. In production when `--global-hotkey` is passed and `portal_factory` is None, it lazy-imports `PortalBackend` from `portal_backend` and `GLib` from `gi.repository`. Never imports `gi` at module top level when `--global-hotkey` is not used.
+  - Never calls `create_remote_desktop_session` or `select_pointer_devices`.
+  - Calls `create_global_shortcuts_session()`, `bind_shortcut(session, SHORTCUT_ID, "Emergency stop", DEFAULT_SHORTCUT)`. Subscribes to `Activated` / `Deactivated` signals on the backend's private D-Bus connection (`backend._conn` / `_ensure_connection()` — verified against `phase12_global_shortcut_probe.py` and `phase12_pointer_parent.py` implementation details during coding, using their exact signal-subscription pattern).
+  - In the main `select` loop (with finite timeout ≤50ms when hotkey enabled, ≤200ms otherwise so `worker.poll()` is checked), pumps `main_context.iteration(False)` in a bounded loop (at most 32 non-blocking iterations per tick) so the loop **never blocks indefinitely and never spawns a nested `loop.run()`**.
+  - `Activated` → `self.engine.emergency_stop("emergency_shortcut")` (log `emergency_shortcut` immediately). `Deactivated` → log only, **never resumes**.
+  - If `--global-hotkey` is requested and setup fails: default behavior is **fail closed** (`exit_code=2`, clean worker cleanup before `ACTIVE` could ever be entered); user can explicitly pass `--allow-missing-hotkey` to continue with stdin/signal emergency controls only (clearly logged `hotkey_unavailable_continuing_by_flag`). Never auto-activates engine after binding.
+
+### Step 5 — Probe tests (`tests/test_phase2c_action_probe.py`, fully mocked)
+All sockets, `subprocess.Popen`, `select.select`, `stdin`, signals, and portal/`GLib` objects are mocked or injected — **zero camera, bwrap, D-Bus, or desktop-input calls**:
+- `process_worker_message` with synthetic `LandmarkPacket` dicts (using `make_hand` helper pattern from `tests/test_gesture_recognition.py`) producing static `OpenPalm` `Recognized` and dynamic `SwipeRight` `Completed` → engine receives triggers and `RecordingActionExecutor` records the exact intent once (no double fire on subsequent held frames or release pair); `emit` patchable via parameter (`emit=None` resolves module `log` inside function).
+- Category pruning: with `"default"` (0 bindings) neither recognizer's `recognize` is called (assert via mocks); with only `media` bindings static recognizer is not called; switching profiles prunes/resets recognizers appropriately.
+- Tracking loss & recovery: single empty-hand frame does not flap; 2 empty-hand frames → `TRACKING_LOST`; 2 recovered frames → `ARMED` (not `ACTIVE`), recognizers `reset()` called, `start` required to resume.
+- Stdin commands: `arm` → `start` → `ACTIVE`; `pause` → `PAUSED`; `start` from `PAUSED` refused (needs `arm`); `emergency` latches from any state; `arm` while latched does **not** clear latch; `clear_emergency` leaves `PAUSED` and clears latch; `profile <name>` switches without activating; `load_profiles` with invalid/malicious temp file leaves engine and active profile unchanged and never executes anything; `load_profiles` never writes files (check temp dir listing before/after).
+- **stdin EOF** (`readline` returns `""`) → loop exits cleanly with `exit_code == 0` (no infinite loop).
+- SIGINT/SIGTERM simulated handler invocation → `engine.emergency_stop` called and cleanup runs.
+- Worker `None` message / EOF → `exit_code == 1`, engine emergency-latched, cleanup terminates worker and removes IPC socket/dir (mock `socket.socket` and `subprocess.Popen` so no real sockets/processes are created).
+- Injected fake portal + fake main context for `--global-hotkey`:
+  - `Activated` triggers `emergency_stop` even while `ACTIVE` and during cooldown; `Deactivated` never resumes.
+  - `create_remote_desktop_session` and `select_pointer_devices` never called on fake portal.
+  - Main-context pump calls `iteration(False)` (never `iteration(True)` or `MainLoop.run`).
+  - Setup failure with default flags → probe exits `2` before worker activation; with `--allow-missing-hotkey` → continues and logs warning.
+- AST hygiene test on `phase2c_action_probe.py`: shebang on line 1 is the **only** `#` in the file, all lines ≤100 chars, 4-space indents, no import of `pointer_control` or `gesture_core`, no `shell=True`.
+
+### Step 6 — Offline verification and report (after implementation approval)
+1. Full test suite from `/home/pawankumarg/Projects/Aervyn/vision`:
+   `PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests` → expect **268 existing + new tests passing** (zero regressions).
+2. Byte-compile without touching repo `__pycache__`:
+   `PYTHONPYCACHEPREFIX=/tmp/opencode/pycache python3 -B -m compileall -q .` → `OK`.
+3. Style audit script (run in memory, writes nothing to repo): AST parse, ≤100-char lines, 4-space indentation, no tabs/CR/trailing whitespace, no `#` comments except line-1 probe shebang, trailing newline.
+4. Report `ruff` as **unavailable** (verified absent in system `python3` and `/home/pawankumarg/Projects/Aervyn/.venv-vision`); do **not** install anything.
+5. Confirm **zero pre-existing source/test files modified** via `stat` modification timestamps — **no `git` commands**. (Only this proposal text file and, if approved, the 4 new Phase 2C code/test files are added.)
+6. Rust not modified → Rust build/tests not needed (state this explicitly).
+7. No live camera run performed; provide exact commands the user can run manually later if they want a live dry-run check.
+
+### Explicitly out of scope for Phase 2C (not built even after proposal approval unless separately requested)
+- Real OS desktop injection for `key.combo`, `mouse.click`, or `media.command` (no new `PointerAdapter`/`PortalBackend` changes, no keyboard remote-desktop consent flow, no uinput/evdev).
+- `app.launch`, `macro.sequence`, shell commands of any kind, multi-step undo, or gesture-based `arm`/`activate`/`clear_emergency`.
+- Any modification to `protocol.py` (wire `GestureEvent` stays untouched), `worker.py`, `sandbox.py`, Phase 2A/2B recognizers or probes, `pointer_control.py`, `phase12_*`, `portal_backend.py`, `parent.py`, `gesture_core.py`, Rust crates, or Tauri UI.
+- On-disk profile files written automatically to `~/.config` (starter profiles live in code; users supply explicit file paths).
+
+---
+
+## 4. Files That Would Need Modification
+
+### 4.1 Existing files modified: **NONE (0)**
+Explicitly untouched:
+- `vision/protocol.py`, `vision/worker.py`, `vision/sandbox.py`
+- `vision/gesture_recognition.py`, `vision/dynamic_gesture_recognition.py`
+- `vision/phase2a_gesture_probe.py`, `vision/phase2b_gesture_probe.py`, `vision/parent.py`, `vision/gesture_core.py`
+- `vision/pointer_control.py`, `vision/phase12_pointer_parent.py`, `vision/phase12_global_shortcut_probe.py`, `vision/portal_backend.py`
+- All existing files under `vision/tests/` and all files under `crates/`
+
+### 4.2 New files created for Phase 2C implementation (only after approval): **4**
+1. `/home/pawankumarg/Projects/Aervyn/vision/gesture_action_engine.py`
+   - Pure stdlib + `protocol` constants. Contains all contracts (`GestureTrigger`, `ActionType`, `ActionSpec`, `GestureBinding`, `ActionProfile`, `ProfileSet`), `starter_profiles()`, loaders/migration, `ActionExecutor`/`RecordingActionExecutor`, `ActionIntent`/`ActionResult`/`ActionDecision`, `SafetyGateConfig`, `ActionEngineState`, and `GestureActionEngine`.
+2. `/home/pawankumarg/Projects/Aervyn/vision/phase2c_action_probe.py`
+   - Camera-only dry-run probe (shebang line 1, no other `#` comments). Host-side static + dynamic recognizers feeding `GestureActionEngine` with `RecordingActionExecutor` default, stdin/signal safety controls, category-pruned recognition, tracking-loss/latch handling, transactional `load_profiles`, optional off-by-default `--global-hotkey` via dependency-injected portal/GLib factory.
+3. `/home/pawankumarg/Projects/Aervyn/vision/tests/test_gesture_action_engine.py`
+   - Offline unit tests for contracts, schema/import security, conflict detection, safety state machine, cooldowns/rate limits, executor failure handling, and AST hygiene.
+4. `/home/pawankumarg/Projects/Aervyn/vision/tests/test_phase2c_action_probe.py`
+   - Fully mocked tests for message routing, recognition pruning, command handling, EOF/signal/worker-EOF safety, cleanup, hotkey simulation, and AST hygiene. No real camera, socket subprocess, or D-Bus access.
+
+No new config files on disk, no new dependencies, no Rust files. (Additionally, this proposal document itself is saved as `/home/pawankumarg/Projects/Aervyn/AERVYN_PHASE2C_ACTION_INTEGRATION_PROPOSAL.txt` at user request; no code files have been written yet.)
+
+---
+
+## 5. Risks and Compatibility Considerations
+
+1. **Three incompatible event shapes vs. strict wire `GestureEvent` (high if ignored — mitigated by design).**
+   `RecognitionEvent` lacks `category`; `DynamicGestureEvent` has extra keys (`direction`, etc.); `protocol.GestureEvent` rejects extras and requires `seq`/`type`. `parent.py:219` hardcodes `seq: 1`, which breaks `MessageStream` on a second message.
+   *Mitigation:* `GestureTrigger` is an in-process contract, not an IPC message. Nothing is serialized into `MessageStream` sockets. `protocol.py` is not modified. `from_wire_dict` exists only for already-validated dicts and assigns `seq` nowhere.
+
+2. **Double or premature triggering from recognizer lifecycles.**
+   Static `_release` emits `Released` + `Completed` at the identical `timestamp_us` (`gesture_recognition.py:554-561`); dynamic `Started` fires at a low candidate threshold and may end `Invalidated`.
+   *Mitigation:* Hard-coded category trigger states (`Recognized` only for Static, `Completed` only for Dynamic). Never make trigger states a profile setting. This also avoids mapping static `Completed` (which actually means release) to an action.
+
+3. **Recognizer cooldown loss on `reset()`, slot-identity instability, and cross-gesture alternation.**
+   Both recognizers wipe cooldowns on `reset()`. Tracker slot reassignment changes `hand_id`/slot, and alternating two gestures (e.g., `OpenPalm` then `ClosedFist`) bypasses same-gesture recognizer cooldowns (`gesture_recognition.py:653-661`).
+   *Mitigation:* Engine maintains its own monotonic cooldowns keyed by **`(gesture, canonical action signature)`** — independent of recognizer `reset()`, `hand_id`, and binding label — plus `global_min_interval_us` (150ms) across different external actions, `max_actions_per_batch` (2 per frame for external actions), and `resume_guard_us` (500ms) on entering `ACTIVE`. Cooldown timestamps are recorded only on real dispatch, and preserved across pause, tracking loss/recovery, profile switches, and `engine.reset()`.
+
+4. **Clock-domain mismatch (`timestamp_us` vs. host monotonic).**
+   Packet `timestamp_us` comes from the worker's packet clock; host `time.monotonic()` is a different epoch. Comparing them naively for staleness would reject every event or accept ancient ones.
+   *Mitigation:* All cooldowns, global rate limits, and resume guards use the injected monotonic `now()` exclusively. Event freshness (`max_event_age_us`/`max_future_skew_us`) uses a separate injected `timestamp_now_us()` function. During implementation we check `worker.py` to see exactly which clock generates `timestamp_us` and pass the matching `time.*_ns() // 1000` function in the probe so `max_event_age_us` and `max_future_skew_us` are exact; unit tests inject deterministic `now` and `timestamp_now_us`.
+
+5. **Safety-latch clearing inconsistencies in existing pointer code.**
+   `PointerController.set_state(STOPPED)` clears `_emergency_latched` (`pointer_control.py:282-283`), `cmd_arm` auto-clears emergency (`phase12_pointer_parent.py:244-246`), recovery from tracking loss jumps straight to `ACTIVE` (`pointer_control.py:417-438`, `phase12_pointer_parent.py:343-361`), and stdin EOF spins (`phase12_pointer_parent.py:158-159`).
+   *Mitigation:* `GestureActionEngine` implements its **own** state machine and `_emergency_latched` flag (never touching `PointerController._emergency_latched` or `pointer_control.py`). `STOPPED` preserves latch; `arm()` never clears latch; `clear_emergency()` requires `PAUSED` and stays `PAUSED`; tracking recovery lands in `ARMED` only (with 2 confirm frames + recognizer `reset()` so half-finished gestures can't resume mid-hold); probe stdin EOF exits cleanly (`exit_code=0`).
+
+6. **Desktop execution capability gap — simulated actions must never masquerade as real ones.**
+   `portal_backend.py` supports only pointer relative motion (`notify_pointer_motion`, `:312-323`), and `PointerAdapter`/`PointerController` are pointer-only. There is **no keyboard, button-click, or media-key backend** in the repo today. Enabling keyboard RemoteDesktop would require portal consent changes and `portal_backend.py`/`pointer_control.py` edits, which Phase 2C explicitly forbids.
+   *Mitigation:* Default and only external executor in Phase 2C is `RecordingActionExecutor` (`simulated=True`). `ActionDecision` and JSON logs carry explicit `simulated: true/false` (`control.pause` and `profile.activate` are real internal engine state changes, marked `simulated=False` because no OS simulation is involved; all external `key.combo`/`mouse.click`/`media.command` in Phase 2C are marked `simulated=True`). Probe banner/status logs state `simulated_only=True` plainly. Unsupported capabilities are rejected explicitly (`capability_unavailable`) with no silent fallback.
+
+7. **Gesture-vocabulary divergence between Python, wire protocol, and Rust.**
+   `protocol.GESTURES` and Rust `GestureId` have `ThumbsUp` and 4 `Swipe*`s, but Python `StaticGestureRecognizer` (`gesture_recognition.py:10`) emits only 4 statics and no `ThumbsUp`, while Rust `SwipeDetector` and Python `DynamicGestureRecognizer` would double-emit swipes if both ran.
+   *Mitigation:* Engine accepts all 9 `protocol.GESTURES` names at the contract level (so future recognizers or Rust FFI adapters work without schema changes), but the Phase 2C probe runs **only Python `StaticGestureRecognizer` and Python `DynamicGestureRecognizer`** — never `GestureCore`/Rust recognizers simultaneously — and logs a warning if a profile binds a gesture the active Python recognizers cannot emit (`unsupported_by_active_recognizer` — warning only, never silently remapped to a different gesture).
+
+8. **Stuck-input hazards for future real executors.**
+   Split key-down/key-up or button-down/button-up actions could leave a modifier or button held if a swipe cancels or tracking drops mid-sequence.
+   *Mitigation:* `ActionSpec` only models **atomic** actions (`key.combo` press+release atomically, `mouse.click` atomic click). No `key_down`, `key_up`, `mouse_down`, `mouse_up`, or drag actions exist. Any future real executor must also implement release-on-pause/emergency hooks separately (out of scope now).
+
+9. **Malicious or malformed profile imports.**
+   Large files, deep JSON nesting (`RecursionError`), duplicate JSON keys with parser-dependent resolution, `NaN`/`Infinity` floats bypassing `min_confidence` comparisons (`NaN < x` is False!), unknown fields smuggling script fields, or string-based `getattr` dispatch.
+   *Mitigation:* 64 KiB pre-parse size limit, `object_pairs_hook` duplicate-key rejection, `parse_constant` rejection of non-finite floats plus `math.isfinite()` on every float field, `type(v) is bool` / `type(v) is int` strict checks (blocking `True == 1` coercion), nesting-depth cap ≤16 and `RecursionError` catch, exact key sets per object, string length caps, and explicit `ActionType` branching (no `getattr` on user strings). Transactional `apply_profiles` ensures a rejected file leaves zero partial state.
+
+10. **D-Bus / GLib main-loop reentrancy and hotkey false confidence.**
+    `PortalBackend` `call_sync` blocks up to 10s (and `bind_shortcut` up to 120s via `_call_request` with nested `GLib.MainLoop`, `portal_backend.py:164-210, 245`). Pumping a nested loop in steady state could dispatch queued callbacks unexpectedly. Conversely, if hotkey setup silently fails while `ACTIVE`, the user loses their global emergency stop.
+    *Mitigation:* Hotkey setup happens **before** engine can be `ACTIVE` (engine starts in `INITIALIZING` and requires explicit `arm` then `start` after startup completes). If `--global-hotkey` is requested and setup fails, probe exits `2` before loop entry by default (fail closed) unless the user explicitly passed `--allow-missing-hotkey`. Steady-state loop only calls non-blocking `main_context.iteration(False)` in bounded bursts, never `loop.run()`. `Deactivated` never resumes; `Activated` always latches emergency immediately. Hotkey is off by default, and all hotkey tests use injected fakes (zero D-Bus).
+
+---
+
+## Decisions Requested for Approval
+
+Please confirm or adjust these four points so I can implement cleanly once approved (or reply "approved as recommended" to accept all defaults):
+
+1. **Execution scope (Recommended: Option A)**
+   - **Option A (recommended):** External desktop action types (`key.combo`, `mouse.click`, `media.command`) run **only** through `RecordingActionExecutor` (dry-run intents, `simulated=True`), while `control.pause` and `profile.activate` genuinely execute inside the engine state machine. Zero pointer/portal/desktop-input changes.
+   - *Alternative (only if you explicitly request it):* additionally implement a real `media.command` executor via MPRIS D-Bus calls (`org.mpris.MediaPlayer2` `PlayPause`/`Next`/`Previous`) — requires no input injection and no `portal_backend.py` edits, but touches real desktop media players and is **not** included unless you opt in.
+2. **Fixed trigger states & 5-action allowlist (Recommended: approve)**
+   - Static `Recognized` only, Dynamic `Completed` only (not configurable per binding). Allowlist of 5 atomic `ActionType`s; exclude `app.launch`, `macro.sequence`, any shell/script field, and all gesture-driven arm/activate/clear-emergency actions.
+3. **Default profile & on-disk config behavior (Recommended: approve)**
+   - `"default"` profile has **0 bindings** (fail-safe); example profiles (`presentation`, `media`) live in `starter_profiles()` in code. No files written to `~/.config`. User files loaded only via explicit `load_profiles <path>` / `--profiles <path>` argument.
+4. **Global emergency hotkey in probe (Recommended: include, off by default)**
+   - Include optional `--global-hotkey` (binds `Ctrl+Shift+Escape` via existing `PortalBackend` GlobalShortcuts API only — never RemoteDesktop, non-blocking main-context pump, fail-closed if setup fails when requested unless `--allow-missing-hotkey` is explicitly passed, tested with injected fake portal/main-context). Alternatively: defer hotkey support to a later phase and rely on stdin `emergency` + SIGINT/SIGTERM only.
