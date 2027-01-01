@@ -1,0 +1,258 @@
+AERVYN Phase 2D — First Real Executor: Linux MPRIS Media (Final Amended Plan)
+
+Status: PLAN ONLY. No implementation. Awaiting approval before any code changes.
+
+## Scope / reuse (unchanged)
+
+- Reuse as-is (NO CHANGES): vision/gesture_action_engine.py (ActionExecutor.capabilities() -> frozenset[str], execute(ActionIntent) -> ActionResult(ok, simulated, detail), close(); RecordingActionExecutor default). Engine semantics relied on: capability_unavailable when capability missing (rejected, no pause); ok=False result -> executor_refused (rejected, no pause); executor exception/bad result -> executor_error + engine PAUSED. ActionSpec.media.command allowlist = play_pause,next,previous,volume_up,volume_down,mute.
+- Reference only (no copy/reuse of loop): vision/phase2c_action_probe.py, vision/portal_backend.py (Gio/GLib session-bus style reference).
+- No changes: gesture_action_engine.py, Phase 2C recognizers/tracking, pointer/portal code, worker.py, protocol.py. No install/git/live media/desktop actions.
+
+## Kept invariants (unchanged)
+
+- MPRIS media control only, session D-Bus/Gio stack (Ubuntu GNOME Wayland target).
+- Map existing media.command ActionSpecs only to supported MPRIS operations; no invented MPRIS features.
+- Explicit opt-in for real execution; RecordingActionExecutor remains default.
+- Mocked D-Bus tests only, zero real media side effects.
+- Unsupported operations explicitly identified/reported.
+
+## Exact proposed files (new only)
+
+1. vision/mpris_media_executor.py — MPRIS backend adapter + executor + selection/capability snapshot/report.
+2. vision/phase2d_mpris_probe.py — focused executor probe (controlled ActionIntent inputs only; no camera/recognition/tracking loop).
+3. vision/tests/test_mpris_media_executor.py — mocked D-Bus/Gio unit tests.
+
+Optional only if needed: vision/tests/test_phase2d_mpris_probe.py (CLI/default-safety parsing, mocked only). No existing files modified.
+
+## MPRIS mapping (standard only)
+
+| ActionSpec.media.command | MPRIS operation | Dispatch preconditions (freshly revalidated immediately before dispatch) |
+|---|---|---|
+| play_pause | org.mpris.MediaPlayer2.Player.PlayPause | target owned+controllable; PlaybackStatus=="Playing" requires CanPause==true; PlaybackStatus in {"Paused","Stopped"} requires CanPlay==true; unknown/missing/unexpected PlaybackStatus => safe rejection (no call) |
+| next | Player.Next | CanControl==true and CanGoNext==true |
+| previous | Player.Previous | CanControl==true and CanGoPrevious==true |
+| volume_up | org.freedesktop.DBus.Properties.Get/Set Player.Volume (double) | CanControl==true, Volume readable+writable; target owned |
+| volume_down | same Get/Set Player.Volume | same |
+
+Explicitly unsupported (never emulated/called): mute (schema-allowed, no standard MPRIS mute) -> ordinary refusal unsupported_command:mute:not_supported_by_mpris_standard. Not mapped/invented: Play, Pause, Stop, Seek, SetPosition, OpenUri, tracklist/metadata, playlist, shuffle/loop/rate, raise/quit, nonstandard props.
+
+## D-Bus interface routing (clarification 1 — explicit)
+
+- org.mpris.MediaPlayer2 (root interface): Identity, DesktopEntry.
+- org.mpris.MediaPlayer2.Player (player interface): PlaybackStatus, CanControl, CanPlay, CanPause, CanGoNext, CanGoPrevious, Volume.
+- Backend property calls take interface explicitly; no ambiguous/default interface guessing.
+- Tests verify correct interface per property.
+
+## Proposed interfaces (vision/mpris_media_executor.py)
+
+MPRIS_BUS_PREFIX = "org.mpris.MediaPlayer2."
+MPRIS_OBJ = "/org/mpris/MediaPlayer2"
+IFACE_ROOT = "org.mpris.MediaPlayer2"
+IFACE_PLAYER = "org.mpris.MediaPlayer2.Player"
+IFACE_PROPS = "org.freedesktop.DBus.Properties"
+IFACE_DBUS = "org.freedesktop.DBus"
+SUPPORTED_MPRIS_COMMANDS = frozenset({"play_pause","next","previous","volume_up","volume_down"})
+UNSUPPORTED_MPRIS_COMMANDS = frozenset({"mute"})  # schema-allowed, standard-unsupported
+
+class MprisBackendError(RuntimeError): ...
+class MprisFatalBackendError(MprisBackendError): ...  # propagates through execute() -> engine PAUSED
+class MprisDisconnectedError(MprisFatalBackendError): ...
+class MprisPermissionDeniedError(MprisFatalBackendError): ...
+class MprisSessionInvalidatedError(MprisFatalBackendError): ...
+
+@dataclass(frozen=True)
+class MprisExecutorConfig:
+    enabled: bool = False      # explicit opt-in gate
+    simulate: bool = True      # real call only when enabled==True and simulate==False
+    preferred_bus_name: str = ""   # exact org.mpris.MediaPlayer2.* name
+    preferred_identity: str = ""   # casefold Identity match
+    volume_step: float = 0.05  # 0 < step <= 1.0
+    min_volume: float = 0.0
+    max_volume: float = 1.0    # configured max; never raise above this
+    call_timeout_ms: int = 1500
+
+@dataclass(frozen=True)
+class MprisPlayerRef:
+    bus_name: str; identity: str; desktop_entry: str; playback_status: str
+    can_control: bool; can_play: bool; can_pause: bool
+    can_go_next: bool; can_go_previous: bool; has_volume_property: bool
+
+@dataclass(frozen=True)
+class MprisCapabilityReport:
+    executor_enabled: bool; connected: bool; selected_player: MprisPlayerRef | None
+    selection_state: str   # none|selected|ambiguous|preferred_missing|preferred_player_conflict|not_connected|disabled
+    supported_commands: frozenset[str]
+    unsupported_commands: frozenset[str]  # always includes mute + unavailable/unknown-state refusals
+    reason: str
+
+class MprisBackend:  # thin Gio session-bus wrapper (injectable/mocked)
+    def __init__(self, config: MprisExecutorConfig): ...
+    def connect(self) -> None: ...
+    def close(self) -> None: ...
+    def is_connected(self) -> bool: ...
+    def list_names(self) -> list[str]: ...
+    def name_has_owner(self, bus_name: str) -> bool: ...
+    def get_property(self, bus_name: str, interface: str, prop: str) -> Any: ...  # explicit interface
+    def set_property(self, bus_name: str, interface: str, prop: str, value: Any, signature: str) -> None: ...
+    def call_player_method(self, bus_name: str, method: str) -> None: ...  # Player.<method> on IFACE_PLAYER
+
+class MprisMediaExecutor(ActionExecutor):
+    def __init__(self, config: MprisExecutorConfig | None = None, backend: MprisBackend | None = None): ...
+    def capabilities(self) -> frozenset[str]: ...            # CACHED SNAPSHOT ONLY; no D-Bus calls
+    def refresh_capabilities(self) -> MprisCapabilityReport: ...  # explicit discovery/refresh; updates snapshot
+    def execute(self, intent: ActionIntent) -> ActionResult: ...  # revalidates before dispatch; fatal propagates
+    def close(self) -> None: ...
+    def capability_report(self) -> MprisCapabilityReport: ...     # last cached report (no D-Bus)
+    def list_players(self) -> tuple[MprisPlayerRef, ...]: ...     # explicit discovery call (used by refresh/probe)
+    def select_player(self) -> tuple[MprisPlayerRef | None, str]: ...
+    def _resolve_target(self) -> tuple[MprisPlayerRef | None, str]: ...
+    def _revalidate_player(self, bus_name: str) -> MprisPlayerRef | None: ...  # fresh owner+props (execute path)
+    def _playpause_supported(self, player: MprisPlayerRef) -> tuple[bool, str]: ...
+    def _player_supports(self, player: MprisPlayerRef, command: str) -> tuple[bool, str]: ...
+    def _compute_volume(self, command: str, current: float) -> tuple[float | None, str]: ...
+    def _dispatch(self, player: MprisPlayerRef, command: str) -> ActionResult: ...
+
+## Capability snapshot (clarification 2 — explicit)
+
+- capabilities() returns a cached frozenset[str] snapshot only. It MUST NOT perform synchronous D-Bus discovery or property calls on every engine capability check.
+- Snapshot is populated/refreshed only through explicit discovery (refresh_capabilities(), which may call list_players()/selection evaluation). Initial snapshot is empty/disabled (frozenset()) until refreshed.
+- refresh_capabilities() updates cached snapshot + cached report. Probe/owner calls it explicitly (not the engine hot path). If refresh encounters fatal D-Bus disconnect/permission/invalidated session, it raises the well-defined fatal error (caller handles); non-fatal discovery issues produce empty/negative snapshot + report reason.
+- execute() MUST always revalidate ownership and relevant capabilities immediately before dispatch (fresh D-Bus reads/checks), regardless of snapshot.
+- Fatal errors during execute() (disconnect/permission/invalidated session) MUST propagate as MprisDisconnectedError / MprisPermissionDeniedError / MprisSessionInvalidatedError so the existing engine catches them and transitions to PAUSED. Ordinary unsupported/refusals return ActionResult(ok=False, ...).
+- Future camera integration constraint (documented): camera/recognition/gesture-processing loop must not block on synchronous D-Bus calls; capability refresh/dispatch must run off the hot gesture path (explicit refresh / executor boundary), never inside per-frame capability polling.
+
+## Player selection (clarification 3 + req 3)
+
+- Eligible = name starts org.mpris.MediaPlayer2.*, name currently owned, CanControl==true (re-read from correct interfaces).
+- One eligible player: automatic selection permitted.
+- Multiple eligible players: dispatch/selection requires explicit preferred_bus_name or preferred_identity; if neither resolves to exactly one eligible match => ambiguous/no-dispatch (selection_state="ambiguous" or "preferred_missing"). No best-player heuristic.
+- Conflicting preferences: if both preferred_bus_name and preferred_identity are set, both must resolve to the same unique eligible player; otherwise return preferred_player_conflict and dispatch nothing.
+- Zero eligible => no_player.
+- Ownership and relevant capabilities revalidated immediately before every operation (execute/dispatch path uses fresh _revalidate_player(); stale snapshot never used for actual call).
+
+## PlayPause (req 1, unchanged)
+
+- Revalidate PlaybackStatus, CanPlay, CanPause, CanControl, ownership immediately before dispatch.
+- Playing => requires CanPause==true. Paused or Stopped => requires CanPlay==true.
+- Unknown/missing/unexpected PlaybackStatus => safe rejection (ok=False, unsupported_command:play_pause:unknown_playback_status), no call.
+- CanControl==false => rejection. No nonstandard fallback.
+
+## Volume semantics (req 2, unchanged)
+
+- Documented: MPRIS Player.Volume changes the SELECTED PLAYER'S APPLICATION VOLUME, not GNOME system/master volume.
+- Read current volume immediately before dispatch (revalidated). Invalid/non-finite => safe rejection.
+- volume_up: target=min(current+step,max_volume); if current >= max_volume do not raise/write (reject/no-op refusal). Never raise above configured max (1.0).
+- volume_down: preserve incremental decreases; DO NOT clamp current down to max first. If current <= min_volume reject. Else target=max(min_volume,current-step) (e.g. 1.5 - 0.05 = 1.45, NOT 1.0). Never raise.
+- Only write when target differs meaningfully; never write > max_volume.
+
+## Executor error semantics (req 4, unchanged)
+
+| Condition | Behavior |
+|---|---|
+| Unsupported command (mute, unknown playback status, missing can_go_next/can_play/can_pause, volume unsupported/unwritable, unknown command) | ActionResult(ok=False, simulated=..., detail="unsupported_command:...") (ordinary refusal) |
+| Ordinary refusal (no player, ambiguous, preferred missing, preferred conflict, player disappeared/ServiceUnknown/name no owner, invalid intent, non-media action, stale capability at dispatch) | ActionResult(ok=False, simulated=..., detail=<reason>) (ordinary refusal) |
+| Fatal D-Bus disconnection | raise MprisDisconnectedError |
+| Fatal permission denial | raise MprisPermissionDeniedError |
+| Fatal invalidated executor session (closed/invalidated backend/session/connection unusable) | raise MprisSessionInvalidatedError |
+| Other unexpected internal exception | safe ActionResult(ok=False, detail="executor_internal_error:<Type>") unless classified fatal; fatal classes always propagate |
+
+- No engine change. Engine catches raised exception -> executor_error + PAUSED (tests prove).
+- capabilities() returns cached snapshot only (no D-Bus). Snapshot exposes {"media.command"} only when explicitly enabled and last explicit refresh found a viable unambiguous dispatch path; otherwise empty so engine gets normal capability_unavailable (no pause).
+- execute() always revalidates before dispatch; fatal propagates.
+
+## Probe architecture (req 5, unchanged)
+
+- vision/phase2d_mpris_probe.py is a focused executor probe using controlled ActionIntent inputs.
+- No camera, no recognizers, no worker subprocess, no process_worker_message, no Phase 2C tracking/recognition loop duplication.
+- Inputs: CLI/manual controlled commands (play_pause,next,previous,volume_up,volume_down,mute) construct ActionIntent/ActionSpec.media_command + synthetic minimal GestureTrigger; prints ActionResult and capability_report().
+- CLI: --executor {recording,mpris} default recording; --real-mpris required for real execution (--executor mpris --real-mpris => enabled=True, simulate=False); without --real-mpris mpris mode stays safe/simulated-disabled (no real calls). --mpris-player-bus, --mpris-player-identity, --mpris-volume-step, --list-players, --refresh-capabilities, --command <media.command>.
+- Default run uses RecordingActionExecutor.
+- Camera integration deferred to later milestone.
+
+## Exact test cases (vision/tests/test_mpris_media_executor.py, all mocked)
+
+Contract/defaults
+1. test_default_engine_uses_recording_executor
+2. test_mpris_disabled_by_default
+3. test_real_requires_explicit_enabled_opt_in
+4. test_recording_default_not_changed
+
+Interface routing (clarification 1)
+5. test_property_interface_routing_root_identity_desktopentry — Identity/DesktopEntry fetched via IFACE_ROOT only.
+6. test_property_interface_routing_player_status_caps_volume — PlaybackStatus,CanControl,CanPlay,CanPause,CanGoNext,CanGoPrevious,Volume fetched via IFACE_PLAYER only.
+7. test_set_property_uses_player_interface_for_volume
+
+Capability snapshot (clarification 2)
+8. test_capabilities_returns_cached_snapshot_no_dbus_calls — no backend discovery/property calls from capabilities().
+9. test_refresh_capabilities_populates_snapshot_explicitly
+10. test_stale_snapshot_does_not_skip_execute_revalidation — execute revalidates despite snapshot.
+11. test_execute_fatal_disconnect_propagates_for_engine_pause (also covered in fatal tests)
+
+Selection (req 3 + clarification 3)
+12. test_one_eligible_player_auto_selected
+13. test_multiple_eligible_players_without_preference_is_ambiguous_no_dispatch
+14. test_multiple_eligible_players_with_preferred_bus_selects
+15. test_multiple_eligible_players_with_preferred_identity_selects_casefold
+16. test_preferred_player_missing_no_dispatch
+17. test_conflicting_bus_and_identity_preferences_return_conflict_no_dispatch — both set but resolve to different eligible players => preferred_player_conflict, no dispatch.
+18. test_revalidate_ownership_before_dispatch_player_disappeared — ordinary refusal, no method call.
+19. test_revalidate_capabilities_before_dispatch — stale capability flip => ordinary refusal, no method call.
+
+PlayPause (req 1)
+20. test_playpause_playing_requires_can_pause
+21. test_playpause_paused_requires_can_play
+22. test_playpause_stopped_requires_can_play
+23. test_playpause_unknown_playback_status_rejected_safely
+24. test_playpause_revalidates_status_and_caps_immediately_before_dispatch
+
+Volume (req 2)
+25. test_volume_up_increments_and_clamps_to_configured_max
+26. test_volume_up_does_not_raise_when_current_at_or_above_max
+27. test_volume_down_preserves_incremental_decrease_when_current_above_max (1.5 -> 1.45, not 1.0)
+28. test_volume_down_clamps_only_at_min
+29. test_volume_never_raises_above_configured_max
+30. test_volume_revalidates_before_dispatch_and_requires_writable_property
+31. test_volume_targets_application_volume_property_only (only Player.Volume get/set used; docstring/report mention asserted)
+
+Mapping/unsupported
+32. test_next_previous_require_cango_flags
+33. test_mute_is_unsupported_and_never_calls_dbus (unsupported_command:mute:not_supported_by_mpris_standard)
+34. test_invalid_intent_or_non_media_action_rejected
+
+Error semantics (req 4)
+35. test_ordinary_unsupported_returns_actionresult_false_no_pause (engine stays ACTIVE)
+36. test_player_disappeared_returns_actionresult_false_no_pause
+37. test_fatal_dbus_disconnection_raises_and_engine_pauses
+38. test_fatal_permission_denied_raises_and_engine_pauses
+39. test_fatal_invalidated_session_raises_and_engine_pauses
+40. test_simulated_mode_does_not_mutate_player
+
+Lifecycle/report
+41. test_capability_report_reflects_selection_and_unsupported_mute
+42. test_close_idempotent_and_invalidates_session
+
+## Implementation order
+
+1. Contract baseline (done/read-only): engine pause-on-exception / refusal-on-ok-false semantics.
+2. mpris_media_executor.py constants/types/errors/config: fatal exception classes, config validation, report/ref dataclasses, explicit interface constants.
+3. MprisBackend (Gio wrapper, injectable): connect/close/list_names/name_has_owner/get_property/set_property/call_player_method with explicit interface arg; classify fatal disconnect/permission/invalidated-session.
+4. Discovery + selection: list_players(), select_player() enforcing one-eligible-auto, multi-eligible-requires-preference, conflicting-preferences => preferred_player_conflict.
+5. Snapshot/refresh: refresh_capabilities() builds cached report+snapshot; capabilities() returns cached snapshot only (no D-Bus).
+6. Revalidation helpers: _revalidate_player() fresh owner+props via correct interfaces before every execute/dispatch.
+7. Command support + volume math: PlayPause status/cap matrix; next/prev cango; volume compute with no-clamp-down-above-max rule.
+8. MprisMediaExecutor.execute/close: explicit opt-in gate; ordinary refusals -> ActionResult(ok=False); fatal classes propagate; simulated mode no mutation.
+9. Mocked tests covering all cases above (interface routing, snapshot no-call, conflict, engine pause/no-pause).
+10. phase2d_mpris_probe.py focused probe: controlled ActionIntent CLI; default recording; explicit real opt-in; explicit refresh command; no camera/worker/recognition loop.
+11. Post-approval verification only: run new tests + existing action-engine tests (mocked); no live media commands.
+
+## Acceptance criteria
+
+- All original + prior requirements retained; no forbidden files modified.
+- Real MPRIS action only with explicit opt-in (--executor mpris --real-mpris / enabled=True, simulate=False).
+- Mute unsupported only; never emulated.
+- Property D-Bus interface routing is explicit and tested.
+- capabilities() is cached snapshot only (no per-check D-Bus); refresh is explicit; execute() always revalidates before dispatch.
+- Ambiguous multi-player => no dispatch. One eligible => auto-select. Conflicting preferences => preferred_player_conflict, no dispatch.
+- PlayPause/volume/selection use fresh revalidation immediately before dispatch.
+- Volume_down preserves decrement above configured max; volume never raised above max; app-volume (not system/master) semantics documented.
+- Fatal disconnect/permission/invalidated session raise well-defined exceptions -> engine PAUSED by existing engine. Ordinary unsupported/refusals return ActionResult(ok=False) and do not pause. All proven by mocked tests.
